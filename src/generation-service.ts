@@ -68,7 +68,7 @@ export class GenerationService {
     reasoning: RequestedReasoning = {},
   ): Promise<PreparedGeneration> {
     const messages = normalizeResponseInput(input);
-    if (instructions !== undefined) {
+    if (instructions !== undefined && instructions !== null) {
       if (typeof instructions !== 'string') {
         throw new InputError('instructions must be a string');
       }
@@ -409,7 +409,7 @@ function normalizeContent(value: unknown, field: string): string {
 }
 
 function normalizeRequestedModel(value: unknown): string | undefined {
-  if (value === undefined) {
+  if (value === undefined || value === null) {
     return undefined;
   }
   if (typeof value !== 'string') {

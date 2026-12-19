@@ -234,7 +234,7 @@ function normalizeTexts(value: unknown): string[] {
 }
 
 function optionalString(value: unknown, name: string): string | undefined {
-  if (value === undefined) {
+  if (value === undefined || value === null) {
     return undefined;
   }
   if (typeof value !== 'string') {
@@ -244,7 +244,7 @@ function optionalString(value: unknown, name: string): string | undefined {
 }
 
 function normalizeRequestedModel(value: unknown): string | undefined {
-  if (value === undefined) {
+  if (value === undefined || value === null) {
     return undefined;
   }
   if (typeof value !== 'string') {
@@ -258,7 +258,7 @@ function normalizeRequestedModel(value: unknown): string | undefined {
 }
 
 function normalizeContext(value: unknown, maxTextChars: number): string[] {
-  if (value === undefined) {
+  if (value === undefined || value === null) {
     return [];
   }
   const context = Array.isArray(value) ? value : [value];
@@ -274,7 +274,7 @@ function normalizeContext(value: unknown, maxTextChars: number): string[] {
 }
 
 function normalizeGlossary(value: unknown, maxTextChars: number): Record<string, string> {
-  if (value === undefined) {
+  if (value === undefined || value === null) {
     return {};
   }
   if (!value || typeof value !== 'object' || Array.isArray(value)) {

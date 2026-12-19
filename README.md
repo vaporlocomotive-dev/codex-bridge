@@ -40,7 +40,7 @@ Codex Bridge
 - reasoning summary, mode, context 및 reasoning 내용 노출
 - 임베딩, 이미지 생성, 오디오, 파인튜닝 등의 다른 OpenAI API
 
-미지원 요청은 조용히 무시하지 않고 `400 invalid_request_error`로 반환합니다.
+미지원 요청은 조용히 무시하지 않고 `400 invalid_request_error`로 반환합니다. advisory 파라미터와 마찬가지로 명시한 `null` 필드(`tools`, `tool_choice`, `n`, `modalities`, `response_format`, `stream_options`, `instructions`, `text`, `/translate`의 `model`·`source`·`target`·`style`·`context`·`glossary` 등)는 지정하지 않은 것과 같이 처리합니다.
 
 Chat의 `system` 메시지는 Codex App Server의 `baseInstructions`로, `developer` 메시지와 Responses의 최상위 `instructions`는 `developerInstructions`로 전달합니다. 이전 `user`·`assistant` 메시지만 검증된 대화 기록으로 주입하므로 시스템 프롬프트가 일반 과거 대화로 약화되지 않습니다. 여러 system/developer 메시지는 같은 역할 안에서 요청 순서대로 결합됩니다. 이 지시들은 응답 내용과 형식을 제어하지만 브리지의 도구 비활성화, 읽기 전용, 네트워크 차단 같은 보안 제약은 바꿀 수 없습니다.
 

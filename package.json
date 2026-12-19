@@ -20,11 +20,11 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@openai/codex": "0.177.4"
+    "@openai/codex": "0.179.0"
   },
   "devDependencies": {
     "@types/node": "^24.19.5",
     "tsx": "^4.23.16",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }

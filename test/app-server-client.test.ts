@@ -8,6 +8,15 @@ import {
   assertReasoningEffortSupported,
   buildCodexChildEnv,
   CodexAppServerClient,
+  CodexAuthenticationError,
+  CodexCancelledError,
+  CodexContextLengthError,
+  CodexPolicyError,
+  CodexProtocolError,
+  CodexRateLimitError,
+  CodexRequestTimeoutError,
+  CodexTurnTimeoutError,
+  CodexUpstreamError,
   collectGpt56ModelCatalog,
   ModelUnavailableError,
   normalizeGpt56Models,
@@ -988,6 +997,569 @@ test('refreshes unauthenticated status on subsequent getStatus and listModels ca
   };
   const models = await client.listModels();
   assert.deepEqual(models.map((entry) => entry.id), ['gpt-5.6-sol']);
+});
+
+test('passes multimodal inputItems, input_image history, outputSchema, and 0.177.4 thread hardening', async () => {
+  const client = new CodexAppServerClient(clientConfig(), () => undefined);
+  const selected = normalizeGpt56Models(RAW_MODELS)[0];
+  assert.ok(selected);
+  const model = selected as CodexModel;
+  client.resolveModel = async () => model;
+
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const harness = client as unknown as {
+    request(
+      method: string,
+      params: Record<string, unknown>,
+      timeoutMs: number,
+    ): Promise<unknown>;
+    waitForTurn(): Promise<{ content: string; usage: null }>;
+  };
+  harness.request = async (method, params) => {
+    calls.push({ method, params });
+    return method === 'thread/start'
+      ? { thread: { id: 'thread-multimodal' }, instructionSources: [] }
+      : { turn: { id: 'turn-multimodal' } };
+  };
+  harness.waitForTurn = async () => ({ content: '{"ok":true}', usage: null });
+
+  const inputItems: Array<
+    | { type: 'text'; text: string }
+    | { type: 'image'; url: string; detail?: 'auto' | 'low' | 'high' | 'original' }
+  > = [
+    { type: 'text', text: 'Inspect this screenshot' },
+    { type: 'image', url: 'data:image/png;base64,AAAA', detail: 'high' },
+    { type: 'image', url: 'data:image/png;base64,BBBB' },
+  ];
+  const historyItems = [
+    {
+      type: 'message',
+      role: 'user',
+      content: [
+        { type: 'input_text', text: 'Previous image' },
+        { type: 'input_image', image_url: 'data:image/png;base64,CCCC', detail: 'low' },
+      ],
+    },
+  ];
+  const outputSchema = {
+    type: 'object',
+    properties: { ok: { type: 'boolean' } },
+    required: ['ok'],
+    additionalProperties: false,
+  };
+
+  const result = await client.runText(
+    'fallback prompt',
+    { id: model.id, model: model.model },
+    {
+      historyItems,
+      inputItems,
+      outputSchema,
+    },
+  );
+  inputItems[0] = { type: 'text', text: 'mutated' };
+
+  assert.deepEqual(result, { content: '{"ok":true}', usage: null });
+
+  const threadStart = calls.find((call) => call.method === 'thread/start');
+  assert.ok(threadStart);
+  assert.equal('environments' in threadStart.params, false);
+  const config = threadStart.params.config as {
+    project_doc_max_bytes?: unknown;
+    features?: Record<string, unknown>;
+  };
+  assert.equal(config.project_doc_max_bytes, 0);
+  const features = config.features ?? {};
+  for (const flag of [
+    'view_image',
+    'sleep_tool',
+    'unified_exec_tty',
+    'multi_agent_v2',
+    'browser_use_external',
+    'browser_use_full_cdp_access',
+    'browser_annotation_api',
+    'code_mode_host',
+    'remote_plugin',
+    'plugin_sharing',
+    'shell_snapshot',
+    'skill_mcp_dependency_install',
+    'tool_call_mcp_elicitation',
+    'auth_elicitation',
+    'in_app_local_automation',
+    'model_catalog_lookup',
+    'network_proxy',
+  ]) {
+    assert.equal(features[flag], false, flag + ' must be disabled');
+  }
+  assert.ok(Object.values(features).every((value) => value === false));
+
+  const inject = calls.find((call) => call.method === 'thread/inject_items');
+  assert.deepEqual(inject?.params.items, historyItems);
+
+  const turnStart = calls.find((call) => call.method === 'turn/start');
+  assert.deepEqual(turnStart?.params.input, [
+    { type: 'text', text: 'Inspect this screenshot' },
+    { type: 'image', url: 'data:image/png;base64,AAAA', detail: 'high' },
+    { type: 'image', url: 'data:image/png;base64,BBBB' },
+  ]);
+  assert.deepEqual(turnStart?.params.outputSchema, outputSchema);
+});
+
+test('rejects non-empty instructionSources with CodexProtocolError and unsubscribes the thread', async () => {
+  const client = new CodexAppServerClient(clientConfig(), () => undefined);
+  const selected = normalizeGpt56Models(RAW_MODELS)[0];
+  assert.ok(selected);
+  const model = selected as CodexModel;
+  client.resolveModel = async () => model;
+
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const harness = client as unknown as {
+    request(
+      method: string,
+      params: Record<string, unknown>,
+      timeoutMs: number,
+    ): Promise<unknown>;
+  };
+  harness.request = async (method, params) => {
+    calls.push({ method, params });
+    if (method === 'thread/start') {
+      return {
+        thread: { id: 'thread-leaked-instructions' },
+        instructionSources: ['AGENTS.md'],
+      };
+    }
+    return {};
+  };
+
+  await assert.rejects(
+    client.runText('Hello', { id: model.id, model: model.model }),
+    (error: unknown) => error instanceof CodexProtocolError,
+  );
+  assert.deepEqual(calls, [
+    calls[0],
+    { method: 'thread/unsubscribe', params: { threadId: 'thread-leaked-instructions' } },
+  ]);
+});
+
+test('declines legacy applyPatchApproval and execCommandApproval requests with denied', () => {
+  const client = new CodexAppServerClient(clientConfig(), () => undefined);
+  const sent: Array<Record<string, unknown>> = [];
+  const internals = client as unknown as {
+    send(message: Record<string, unknown>): void;
+    handleServerRequest(message: { id: number; method: string }): void;
+  };
+  internals.send = (message) => {
+    sent.push(message);
+  };
+
+  internals.handleServerRequest({ id: 10, method: 'applyPatchApproval' });
+  internals.handleServerRequest({ id: 11, method: 'execCommandApproval' });
+
+  assert.deepEqual(sent, [
+    { id: 10, result: { decision: 'denied' } },
+    { id: 11, result: { decision: 'denied' } },
+  ]);
+});
+
+test('unsubscribes late thread/start on abort and flushes turn/interrupt before thread/unsubscribe', async () => {
+  const selected = normalizeGpt56Models(RAW_MODELS)[0];
+  assert.ok(selected);
+  const model = selected as CodexModel;
+
+  // 1) Late thread/start abort -> unsubscribes when thread/start eventually resolves
+  {
+    const client = new CodexAppServerClient(clientConfig(), () => undefined);
+    client.resolveModel = async () => model;
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let resolveThreadStart!: (value: unknown) => void;
+    const threadStartPending = new Promise((resolve) => {
+      resolveThreadStart = resolve;
+    });
+    const abortController = new AbortController();
+    const harness = client as unknown as {
+      request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown>;
+    };
+    harness.request = async (method, params) => {
+      calls.push({ method, params });
+      if (method === 'thread/start') {
+        queueMicrotask(() => abortController.abort());
+        return threadStartPending;
+      }
+      return {};
+    };
+
+    await assert.rejects(
+      client.runText(
+        'Hello',
+        { id: model.id, model: model.model },
+        { signal: abortController.signal },
+      ),
+      (error: unknown) => error instanceof CodexCancelledError,
+    );
+    assert.equal(calls.filter((call) => call.method === 'thread/unsubscribe').length, 0);
+
+    resolveThreadStart({ thread: { id: 'thread-late-abort' } });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(
+      calls.filter((call) => call.method === 'thread/unsubscribe'),
+      [{ method: 'thread/unsubscribe', params: { threadId: 'thread-late-abort' } }],
+    );
+  }
+
+  // 2) turn/interrupt completes strictly before thread/unsubscribe is sent
+  {
+    const client = new CodexAppServerClient(clientConfig(), () => undefined);
+    client.resolveModel = async () => model;
+    const events: string[] = [];
+    let resolveInterrupt!: () => void;
+    const interruptPending = new Promise<void>((resolve) => {
+      resolveInterrupt = resolve;
+    });
+    const abortController = new AbortController();
+    const harness = client as unknown as {
+      request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown>;
+    };
+    harness.request = async (method) => {
+      events.push('start:' + method);
+      if (method === 'thread/start') {
+        return { thread: { id: 'thread-order' } };
+      }
+      if (method === 'turn/start') {
+        queueMicrotask(() => abortController.abort());
+        return { turn: { id: 'turn-order-1' } };
+      }
+      if (method === 'turn/interrupt') {
+        await interruptPending;
+        events.push('end:turn/interrupt');
+        return {};
+      }
+      return {};
+    };
+
+    const runPromise = client.runText(
+      'Hello',
+      { id: model.id, model: model.model },
+      { signal: abortController.signal },
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(events.includes('start:turn/interrupt'), true);
+    assert.equal(events.includes('start:thread/unsubscribe'), false);
+
+    resolveInterrupt();
+    await assert.rejects(runPromise, (error: unknown) => error instanceof CodexCancelledError);
+    assert.ok(events.indexOf('end:turn/interrupt') < events.indexOf('start:thread/unsubscribe'));
+  }
+});
+
+test('captures moderation flags on final answers, suppresses partial_answer, and prefers tokenUsage.total', async () => {
+  const client = new CodexAppServerClient(clientConfig(), () => undefined);
+  const harness = client as unknown as {
+    handleNotification(method: string, params: Record<string, unknown>): void;
+    waitForTurn(
+      threadId: string,
+      options: { onDelta?: (delta: string) => void },
+    ): Promise<{ content: string; usage: unknown; moderated?: boolean }>;
+  };
+
+  // 1) partial_answer suppressed, moderation from item/completed, tokenUsage.total preferred over last
+  {
+    const deltas: string[] = [];
+    const pending = harness.waitForTurn('thread-mod-1', {
+      onDelta: (delta) => deltas.push(delta),
+    });
+
+    harness.handleNotification('item/started', {
+      threadId: 'thread-mod-1',
+      item: { type: 'agentMessage', id: 'partial-1', phase: 'partial_answer' },
+    });
+    harness.handleNotification('item/agentMessage/delta', {
+      threadId: 'thread-mod-1',
+      itemId: 'partial-1',
+      delta: 'hidden partial',
+    });
+    harness.handleNotification('item/completed', {
+      threadId: 'thread-mod-1',
+      item: {
+        type: 'agentMessage',
+        id: 'partial-1',
+        phase: 'partial_answer',
+        text: 'hidden partial',
+      },
+    });
+
+    harness.handleNotification('item/started', {
+      threadId: 'thread-mod-1',
+      item: { type: 'agentMessage', id: 'final-1', phase: 'final_answer' },
+    });
+    harness.handleNotification('item/agentMessage/delta', {
+      threadId: 'thread-mod-1',
+      itemId: 'final-1',
+      delta: 'safe answer',
+    });
+    harness.handleNotification('item/completed', {
+      threadId: 'thread-mod-1',
+      item: {
+        type: 'agentMessage',
+        id: 'final-1',
+        phase: 'final_answer',
+        text: 'safe answer',
+        moderation: { moderated: true },
+      },
+    });
+    harness.handleNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-mod-1',
+      tokenUsage: {
+        total: {
+          totalTokens: 50,
+          inputTokens: 30,
+          cachedInputTokens: 5,
+          outputTokens: 20,
+          reasoningOutputTokens: 4,
+        },
+        last: {
+          totalTokens: 12,
+          inputTokens: 8,
+          cachedInputTokens: 1,
+          outputTokens: 4,
+          reasoningOutputTokens: 0,
+        },
+      },
+    });
+    harness.handleNotification('turn/completed', {
+      threadId: 'thread-mod-1',
+      turn: {
+        status: 'completed',
+        items: [{ type: 'agentMessage', phase: 'final_answer', text: 'safe answer' }],
+      },
+    });
+
+    assert.deepEqual(deltas, ['safe answer']);
+    assert.deepEqual(await pending, {
+      content: 'safe answer',
+      moderated: true,
+      usage: {
+        totalTokens: 50,
+        inputTokens: 30,
+        cachedInputTokens: 5,
+        outputTokens: 20,
+        reasoningOutputTokens: 4,
+      },
+    });
+  }
+
+  // 2) moderation from turn.items[] and tokenUsage.last fallback when total is invalid
+  {
+    const pending = harness.waitForTurn('thread-mod-2', {});
+    harness.handleNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-mod-2',
+      tokenUsage: {
+        total: { totalTokens: -1 },
+        last: {
+          totalTokens: 10,
+          inputTokens: 6,
+          cachedInputTokens: 0,
+          outputTokens: 4,
+          reasoningOutputTokens: 0,
+        },
+      },
+    });
+    harness.handleNotification('turn/completed', {
+      threadId: 'thread-mod-2',
+      turn: {
+        status: 'completed',
+        items: [
+          {
+            type: 'agent_message',
+            phase: 'final_answer',
+            text: 'moderated from turn',
+            moderation: { moderated: true },
+          },
+        ],
+      },
+    });
+
+    assert.deepEqual(await pending, {
+      content: 'moderated from turn',
+      moderated: true,
+      usage: {
+        totalTokens: 10,
+        inputTokens: 6,
+        cachedInputTokens: 0,
+        outputTokens: 4,
+        reasoningOutputTokens: 0,
+      },
+    });
+  }
+});
+
+test('maps TurnError codexErrorInfo variants and lifecycle errors to typed classes', async () => {
+  const client = new CodexAppServerClient(clientConfig({ requestTimeoutMs: 25 }), () => undefined);
+  const harness = client as unknown as {
+    child: unknown;
+    status: { ready: boolean; authMode: string | null; planType: string | null; error?: string };
+    send(message: unknown): void;
+    requestRaw<T>(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<T>;
+    handleNotification(method: string, params: Record<string, unknown>): void;
+    waitForTurn(threadId: string, options: Record<string, unknown>): Promise<unknown>;
+  };
+
+  const cases: Array<{
+    via: 'turn/completed' | 'error';
+    error: Record<string, unknown>;
+    check: (error: unknown) => boolean;
+  }> = [
+    {
+      via: 'turn/completed',
+      error: { message: 'Context full', codexErrorInfo: 'contextWindowExceeded' },
+      check: (e) => e instanceof CodexContextLengthError && /Context full/.test(e.message),
+    },
+    {
+      via: 'turn/completed',
+      error: { message: 'Too many requests', codexErrorInfo: 'rateLimitExceeded' },
+      check: (e) => e instanceof CodexRateLimitError,
+    },
+    {
+      via: 'error',
+      error: { message: 'Usage exhausted', codexErrorInfo: 'usageLimitExceeded' },
+      check: (e) => e instanceof CodexRateLimitError,
+    },
+    {
+      via: 'error',
+      error: { message: 'Budget hit', codexErrorInfo: 'sessionBudgetExceeded' },
+      check: (e) => e instanceof CodexRateLimitError,
+    },
+    {
+      via: 'turn/completed',
+      error: { message: 'Org spend cap', codexErrorInfo: { workspaceSpendLimitExceeded: {} } },
+      check: (e) => e instanceof CodexRateLimitError,
+    },
+    {
+      via: 'turn/completed',
+      error: { message: 'Bearer secret-token expired', codexErrorInfo: 'unauthorized' },
+      check: (e) =>
+        e instanceof CodexAuthenticationError &&
+        !e.message.includes('secret-token') &&
+        e.message.includes('[REDACTED]'),
+    },
+    {
+      via: 'turn/completed',
+      error: { message: 'Cyber blocked', codexErrorInfo: 'cyberPolicy' },
+      check: (e) => e instanceof CodexPolicyError,
+    },
+    {
+      via: 'error',
+      error: { message: 'Bio blocked', codexErrorInfo: 'bioPolicy' },
+      check: (e) => e instanceof CodexPolicyError,
+    },
+    {
+      via: 'turn/completed',
+      error: { message: 'Policy violation', codexErrorInfo: 'misalignmentPolicyViolation' },
+      check: (e) => e instanceof CodexPolicyError,
+    },
+    {
+      via: 'error',
+      error: { message: 'Hook denied', codexErrorInfo: 'inferenceHookDenied' },
+      check: (e) => e instanceof CodexPolicyError,
+    },
+    {
+      via: 'turn/completed',
+      error: {
+        message: 'Bad gateway',
+        codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 502 } },
+      },
+      check: (e) => e instanceof CodexUpstreamError && e.httpStatusCode === 502,
+    },
+    {
+      via: 'error',
+      error: {
+        message: 'Stream dropped',
+        codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 503 } },
+      },
+      check: (e) => e instanceof CodexUpstreamError && e.httpStatusCode === 503,
+    },
+    {
+      via: 'turn/completed',
+      error: { message: 'Overloaded', codexErrorInfo: 'serverOverloaded' },
+      check: (e) => e instanceof CodexUpstreamError && e.httpStatusCode === undefined,
+    },
+    {
+      via: 'error',
+      error: { message: 'Flex unavailable', codexErrorInfo: 'flexUnavailable' },
+      check: (e) => e instanceof CodexUpstreamError,
+    },
+    {
+      via: 'turn/completed',
+      error: { message: 'Internal error', codexErrorInfo: 'internalServerError' },
+      check: (e) => e instanceof CodexUpstreamError,
+    },
+  ];
+
+  for (const [index, entry] of cases.entries()) {
+    const threadId = 'thread-err-' + index;
+    const pending = harness.waitForTurn(threadId, {});
+    if (entry.via === 'error') {
+      harness.handleNotification('error', {
+        threadId,
+        willRetry: false,
+        error: entry.error,
+      });
+    } else {
+      harness.handleNotification('turn/completed', {
+        threadId,
+        turn: { status: 'failed', error: entry.error },
+      });
+    }
+    await assert.rejects(pending, entry.check);
+  }
+
+  // Turn timeout throws CodexTurnTimeoutError
+  await assert.rejects(
+    harness.waitForTurn('thread-turn-timeout', {}),
+    (error: unknown) => error instanceof CodexTurnTimeoutError && /timed out/.test(error.message),
+  );
+
+  // RPC timeout throws CodexRequestTimeoutError
+  harness.send = () => undefined;
+  await assert.rejects(
+    harness.requestRaw('model/list', {}, 15),
+    (error: unknown) =>
+      error instanceof CodexRequestTimeoutError && /timed out/.test(error.message),
+  );
+
+  // Unauthenticated listModels throws CodexAuthenticationError
+  const authClient = new CodexAppServerClient(clientConfig(), () => undefined);
+  const authHarness = authClient as unknown as {
+    child: unknown;
+    status: { ready: boolean; authMode: string | null; planType: string | null; error?: string };
+    request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown>;
+  };
+  const stubAuthChild = { killed: false, kill() { this.killed = true; } };
+  authHarness.child = stubAuthChild;
+  authHarness.status = { ready: false, authMode: null, planType: null };
+  authHarness.request = async () => ({ account: null, requiresOpenaiAuth: true });
+  await assert.rejects(
+    authClient.listModels(),
+    (error: unknown) => error instanceof CodexAuthenticationError,
+  );
+});
+
+test('assertReasoningEffortSupported validates any advertised effort string strictly', () => {
+  const model: CodexModel = {
+    id: 'gpt-5.6-custom',
+    model: 'gpt-5.6-custom',
+    displayName: 'GPT-5.6 Custom',
+    isDefault: true,
+    supportedReasoningEfforts: [
+      { reasoningEffort: 'low' },
+      { reasoningEffort: 'max' },
+      { reasoningEffort: 'ultra' },
+    ],
+  };
+
+  assert.doesNotThrow(() => assertReasoningEffortSupported(model, 'max'));
+  assert.doesNotThrow(() => assertReasoningEffortSupported(model, 'ULTRA'));
+  assert.throws(() => assertReasoningEffortSupported(model, 'medium'), ModelUnavailableError);
+  assert.throws(() => assertReasoningEffortSupported(model, '   '), ModelUnavailableError);
 });
 
 function clientConfig(overrides: Partial<AppConfig> = {}): AppConfig {

@@ -3,6 +3,7 @@ import { loadConfig } from './config.js';
 import { loadLocalAuth } from './auth.js';
 import { TranslationCache } from './cache.js';
 import { CodexAppServerClient } from './app-server-client.js';
+import { SafeImageInputResolver } from './image-input.js';
 import { TranslationService } from './translation-service.js';
 import { GenerationService } from './generation-service.js';
 import { createHttpServer, shutdownServer } from './http-server.js';
@@ -21,8 +22,11 @@ async function main(): Promise<void> {
   await cache.initialize();
 
   const client = new CodexAppServerClient(config);
+  const imageResolver = new SafeImageInputResolver({
+    timeoutMs: Math.min(config.requestTimeoutMs, 15_000),
+  });
   const translations = new TranslationService(config, client, cache);
-  const generations = new GenerationService(config, client);
+  const generations = new GenerationService(config, client, imageResolver);
   const server = createHttpServer(config, localAuth.token, client, translations, generations);
 
   await new Promise<void>((resolve, reject) => {

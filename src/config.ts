@@ -109,9 +109,9 @@ export function loadConfig(): AppConfig {
     bodyLimitBytes: integerEnv(
       'CODEX_BRIDGE_BODY_LIMIT',
       'CODEX_TRANSLATOR_BODY_LIMIT',
-      1_048_576,
+      12_582_912,
       1_024,
-      10_485_760,
+      16_777_216,
     ),
     maxTextChars: integerEnv(
       'CODEX_BRIDGE_MAX_TEXT_CHARS',

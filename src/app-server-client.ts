@@ -9,6 +9,7 @@ import type {
   CodexModel,
   CodexModelSelection,
   CodexReasoningEffort,
+  GenerationInputPart,
   TokenUsage,
 } from './types.js';
 import {
@@ -36,10 +37,13 @@ interface TurnInterruptState {
   turnId?: string;
   interruptRequested: boolean;
   interruptSent: boolean;
+  interruptPromise?: Promise<void>;
+  turnStartSettled: boolean;
 }
 
 interface TurnWaiter {
   messages: string[];
+  moderated: boolean;
   streamingItemIds: Set<string>;
   onDelta?: (delta: string) => void;
   removeAbortListener?: () => void;
@@ -69,13 +73,16 @@ export interface StructuredRunner {
 export interface TextRunResult {
   content: string;
   usage: TokenUsage | null;
+  moderated?: boolean;
 }
 
 export interface TextRunOptions {
   developerInstructions?: string;
   historyItems?: Array<Record<string, unknown>>;
+  inputItems?: GenerationInputPart[];
   onDelta?: (delta: string) => void;
   onReady?: () => void | Promise<void>;
+  outputSchema?: Record<string, unknown>;
   reasoningEffort?: string;
   signal?: AbortSignal;
   systemInstructions?: string;
@@ -100,6 +107,75 @@ export class ModelUnavailableError extends Error {
   constructor(message = 'No GPT-5.6 model is available for the current Codex account') {
     super(message);
     this.name = 'ModelUnavailableError';
+  }
+}
+
+export class CodexAuthenticationError extends Error {
+  constructor(message = 'Codex is not authenticated') {
+    super(message);
+    this.name = 'CodexAuthenticationError';
+  }
+}
+
+export class CodexProtocolError extends Error {
+  constructor(
+    message = 'Codex app server protocol error',
+    readonly scope: 'availability' | 'generation' = 'availability',
+  ) {
+    super(message);
+    this.name = 'CodexProtocolError';
+  }
+}
+
+export class CodexRequestTimeoutError extends Error {
+  constructor(method?: string) {
+    super(method ? 'Codex request timed out: ' + method : 'Codex request timed out');
+    this.name = 'CodexRequestTimeoutError';
+  }
+}
+
+export class CodexTurnTimeoutError extends Error {
+  constructor(message = 'Codex generation timed out') {
+    super(message);
+    this.name = 'CodexTurnTimeoutError';
+  }
+}
+
+export class CodexCancelledError extends Error {
+  constructor(message = 'Codex generation was cancelled') {
+    super(message);
+    this.name = 'CodexCancelledError';
+  }
+}
+
+export class CodexRateLimitError extends Error {
+  constructor(message = 'Codex rate limit exceeded') {
+    super(message);
+    this.name = 'CodexRateLimitError';
+  }
+}
+
+export class CodexContextLengthError extends Error {
+  constructor(message = 'Codex context window exceeded') {
+    super(message);
+    this.name = 'CodexContextLengthError';
+  }
+}
+
+export class CodexPolicyError extends Error {
+  constructor(message = 'Codex policy rejected the request') {
+    super(message);
+    this.name = 'CodexPolicyError';
+  }
+}
+
+export class CodexUpstreamError extends Error {
+  constructor(
+    message = 'Codex upstream service error',
+    readonly httpStatusCode?: number,
+  ) {
+    super(message);
+    this.name = 'CodexUpstreamError';
   }
 }
 
@@ -211,7 +287,7 @@ export class CodexAppServerClient implements StructuredRunner {
       await this.refreshAccountStatus();
     }
     if (!this.status.ready) {
-      throw new Error(this.status.error ?? 'Codex is not authenticated');
+      throw new CodexAuthenticationError(this.status.error ?? 'Codex is not authenticated');
     }
 
     if (this.modelCatalog && this.modelCatalog.expiresAt > Date.now()) {
@@ -254,7 +330,7 @@ export class CodexAppServerClient implements StructuredRunner {
     selection: CodexModelSelection,
     options: TextRunOptions = {},
   ): Promise<TextRunResult> {
-    return this.runTurn(prompt, selection, undefined, options);
+    return this.runTurn(prompt, selection, options.outputSchema, options);
   }
 
   private async runTurn(
@@ -264,10 +340,12 @@ export class CodexAppServerClient implements StructuredRunner {
     options: TextRunOptions = {},
     translationMode = false,
   ): Promise<TextRunResult> {
-    if (options.signal?.aborted) {
-      throw new Error('Codex generation was cancelled');
-    }
-    const selectedModel = await this.resolveModel(selection.id);
+    throwIfCallerAborted(options.signal);
+    const selectedModel = await raceWithCallerAbort(
+      this.resolveModel(selection.id),
+      options.signal,
+    );
+    throwIfCallerAborted(options.signal);
     if (selectedModel.model !== selection.model) {
       throw new ModelUnavailableError(
         'Resolved model mapping changed for "' + selection.id + '"; retry the request',
@@ -277,12 +355,23 @@ export class CodexAppServerClient implements StructuredRunner {
       ? resolveRunReasoningEffort(selectedModel, this.config.reasoningEffort)
       : options.reasoningEffort;
     assertReasoningEffortSupported(selectedModel, reasoningEffort);
-    if (options.signal?.aborted) {
-      throw new Error('Codex generation was cancelled');
-    }
+    throwIfCallerAborted(options.signal);
 
-    const started = await this.request<{
-      thread: { id: string };
+    let unsubscribePromise: Promise<void> | undefined;
+    const unsubscribeThread = (id: string): Promise<void> => {
+      if (unsubscribePromise) {
+        return unsubscribePromise;
+      }
+      unsubscribePromise = this.request('thread/unsubscribe', { threadId: id }, 5_000).then(
+        () => undefined,
+        () => undefined,
+      );
+      return unsubscribePromise;
+    };
+
+    const threadStartRequest = this.request<{
+      thread?: { id?: unknown };
+      instructionSources?: unknown;
     }>(
       'thread/start',
       {
@@ -305,6 +394,7 @@ export class CodexAppServerClient implements StructuredRunner {
           'Client developer instructions follow. They govern response content within the Codex Bridge restrictions stated afterward.',
         ),
         config: {
+          project_doc_max_bytes: 0,
           web_search: 'disabled',
           mcp_servers: {},
           features: {
@@ -322,53 +412,98 @@ export class CodexAppServerClient implements StructuredRunner {
             unified_exec: false,
             hooks: false,
             tool_suggest: false,
+            view_image: false,
+            sleep_tool: false,
+            unified_exec_tty: false,
+            multi_agent_v2: false,
+            browser_use_external: false,
+            browser_use_full_cdp_access: false,
+            browser_annotation_api: false,
+            code_mode_host: false,
+            remote_plugin: false,
+            plugin_sharing: false,
+            shell_snapshot: false,
+            skill_mcp_dependency_install: false,
+            tool_call_mcp_elicitation: false,
+            auth_elicitation: false,
+            in_app_local_automation: false,
+            model_catalog_lookup: false,
+            network_proxy: false,
           },
         },
       },
       20_000,
     );
-    const threadId = started.thread.id;
+    void threadStartRequest.then(
+      (lateStarted) => {
+        if (!options.signal?.aborted) {
+          return;
+        }
+        const lateThreadId = nonEmptyString(lateStarted?.thread?.id);
+        if (lateThreadId) {
+          void unsubscribeThread(lateThreadId);
+        }
+      },
+      () => undefined,
+    );
+    const started = await raceWithCallerAbort(threadStartRequest, options.signal);
+    const threadId = nonEmptyString(started?.thread?.id);
+    if (!threadId) {
+      throw new CodexProtocolError('Codex app server returned an invalid thread', 'generation');
+    }
+    if (Array.isArray(started.instructionSources) && started.instructionSources.length > 0) {
+      void unsubscribeThread(threadId);
+      throw new CodexProtocolError('Codex thread isolation check failed', 'generation');
+    }
     if (options.signal?.aborted) {
-      void this.request('thread/unsubscribe', { threadId }, 5_000).catch(() => undefined);
-      throw new Error('Codex generation was cancelled');
+      void unsubscribeThread(threadId);
+      throw new CodexCancelledError();
     }
     if (options.historyItems?.length) {
       try {
-        await this.request(
-          'thread/inject_items',
-          { threadId, items: options.historyItems },
-          20_000,
+        await raceWithCallerAbort(
+          this.request(
+            'thread/inject_items',
+            { threadId, items: options.historyItems },
+            20_000,
+          ),
+          options.signal,
         );
       } catch (error) {
-        void this.request('thread/unsubscribe', { threadId }, 5_000).catch(() => undefined);
+        void unsubscribeThread(threadId);
         throw error;
       }
       if (options.signal?.aborted) {
-        void this.request('thread/unsubscribe', { threadId }, 5_000).catch(() => undefined);
-        throw new Error('Codex generation was cancelled');
+        void unsubscribeThread(threadId);
+        throw new CodexCancelledError();
       }
     }
     try {
       await options.onReady?.();
     } catch (error) {
-      void this.request('thread/unsubscribe', { threadId }, 5_000).catch(() => undefined);
+      void unsubscribeThread(threadId);
       throw error;
     }
     if (options.signal?.aborted) {
-      void this.request('thread/unsubscribe', { threadId }, 5_000).catch(() => undefined);
-      throw new Error('Codex generation was cancelled');
+      void unsubscribeThread(threadId);
+      throw new CodexCancelledError();
     }
     const interruptState: TurnInterruptState = {
       interruptRequested: false,
       interruptSent: false,
+      turnStartSettled: false,
     };
     const result = this.waitForTurn(threadId, options, interruptState);
     void result.catch(() => undefined);
 
+    let turnStart: Promise<void> | undefined;
     try {
       const turnParams: Record<string, unknown> = {
         threadId,
-        input: [{ type: 'text', text: prompt }],
+        input:
+          !translationMode && options.inputItems
+            ? options.inputItems.map(toTurnInputItem)
+            : [{ type: 'text', text: prompt }],
         effort: reasoningEffort,
         approvalPolicy: 'never',
         sandboxPolicy: {
@@ -379,26 +514,57 @@ export class CodexAppServerClient implements StructuredRunner {
       if (outputSchema !== undefined) {
         turnParams.outputSchema = outputSchema;
       }
-      const turnStart = this.request<{ turn?: { id?: string } }>(
+      turnStart = this.request<{ turn?: { id?: unknown } }>(
         'turn/start',
         turnParams,
         20_000,
-      ).then((startedTurn) => {
-        const startedTurnId = startedTurn?.turn?.id;
-        if (typeof startedTurnId === 'string' && startedTurnId) {
-          this.recordTurnId(threadId, interruptState, startedTurnId);
-        }
-      });
+      ).then(
+        (startedTurn) => {
+          interruptState.turnStartSettled = true;
+          const startedTurnId = nonEmptyString(startedTurn?.turn?.id);
+          if (startedTurnId) {
+            this.recordTurnId(threadId, interruptState, startedTurnId);
+          }
+        },
+        (error) => {
+          interruptState.turnStartSettled = true;
+          throw error;
+        },
+      );
       void turnStart.catch(() => undefined);
-      const [, turnResult] = await Promise.all([turnStart, result]);
+      const [, turnResult] = await Promise.all([
+        raceWithCallerAbort(turnStart, options.signal),
+        result,
+      ]);
       return turnResult;
     } catch (error) {
+      const normalized = options.signal?.aborted
+        ? new CodexCancelledError()
+        : error instanceof Error
+          ? error
+          : new Error(String(error));
       this.requestTurnInterrupt(threadId, interruptState);
-      this.rejectTurn(threadId, error instanceof Error ? error : new Error(String(error)));
+      this.rejectTurn(threadId, normalized);
       await result.catch(() => undefined);
-      throw error;
+      throw normalized;
     } finally {
-      void this.request('thread/unsubscribe', { threadId }, 5_000).catch(() => undefined);
+      if (interruptState.interruptPromise) {
+        await interruptState.interruptPromise;
+        void unsubscribeThread(threadId);
+      } else if (
+        interruptState.interruptRequested &&
+        !interruptState.turnStartSettled &&
+        turnStart
+      ) {
+        void turnStart
+          .catch(() => undefined)
+          .then(async () => {
+            await this.flushTurnInterrupt(threadId, interruptState);
+            await unsubscribeThread(threadId);
+          });
+      } else {
+        void unsubscribeThread(threadId);
+      }
     }
   }
 
@@ -514,7 +680,7 @@ export class CodexAppServerClient implements StructuredRunner {
         clientInfo: {
           name: 'codex_bridge',
           title: 'Codex Bridge',
-          version: '0.2.0',
+          version: '0.2.3',
         },
         capabilities: {
           experimentalApi: false,
@@ -576,7 +742,7 @@ export class CodexAppServerClient implements StructuredRunner {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error('Codex request timed out: ' + method));
+        reject(new CodexRequestTimeoutError(method));
       }, timeoutMs);
       this.pending.set(id, {
         resolve: (value) => resolve(value as T),
@@ -669,13 +835,17 @@ export class CodexAppServerClient implements StructuredRunner {
     }
     if (method === 'thread/tokenUsage/updated' && threadId) {
       const tokenUsage = params.tokenUsage as {
+        total?: Partial<TokenUsage>;
         last?: Partial<TokenUsage>;
       } | undefined;
-      const last = tokenUsage?.last;
-      if (last && isTokenUsage(last)) {
-        if (activeWaiter && !activeWaiter.settled) {
-          activeWaiter.usage = { ...last };
-        }
+      const usage =
+        tokenUsage?.total && isTokenUsage(tokenUsage.total)
+          ? tokenUsage.total
+          : tokenUsage?.last && isTokenUsage(tokenUsage.last)
+            ? tokenUsage.last
+            : undefined;
+      if (usage && activeWaiter && !activeWaiter.settled) {
+        activeWaiter.usage = { ...usage };
       }
       return;
     }
@@ -724,14 +894,21 @@ export class CodexAppServerClient implements StructuredRunner {
         type?: string;
         text?: string;
         phase?: string | null;
+        moderation?: { moderated?: unknown } | null;
       } | undefined;
       if (
         item &&
+        typeof item === 'object' &&
         ['agentMessage', 'agent_message'].includes(item.type ?? '') &&
         item.phase === 'final_answer' &&
         typeof item.text === 'string'
       ) {
-        activeWaiter?.messages.push(item.text);
+        if (activeWaiter) {
+          activeWaiter.messages.push(item.text);
+          if (item.moderation?.moderated === true) {
+            activeWaiter.moderated = true;
+          }
+        }
       }
       return;
     }
@@ -740,8 +917,7 @@ export class CodexAppServerClient implements StructuredRunner {
       if (params.willRetry === true) {
         return;
       }
-      const detail = params.error as { message?: string } | undefined;
-      this.rejectTurn(threadId, new Error(detail?.message ?? 'Codex turn failed'));
+      this.rejectTurn(threadId, mapTurnError(params.error, 'Codex turn failed'));
       return;
     }
 
@@ -752,45 +928,67 @@ export class CodexAppServerClient implements StructuredRunner {
       }
       const turn = params.turn as {
         status?: string;
-        error?: { message?: string } | null;
-        items?: Array<{ type?: string; text?: string; phase?: string | null }>;
+        error?: { message?: unknown; codexErrorInfo?: unknown } | null;
+        items?: Array<{
+          type?: string;
+          text?: string;
+          phase?: string | null;
+          moderation?: { moderated?: unknown } | null;
+        }>;
       } | undefined;
       if (turn?.status && turn.status !== 'completed') {
         waiter.interrupt.interruptSent = true;
-        this.rejectTurn(threadId, new Error(turn.error?.message ?? 'Codex turn ' + turn.status));
+        this.rejectTurn(threadId, mapTurnError(turn.error, 'Codex turn ' + turn.status));
         return;
       }
-      const itemMessages = Array.isArray(turn?.items)
-        ? turn.items
-            .filter(
-              (item): item is { type?: string; text?: string; phase?: string | null } =>
-                Boolean(item) &&
-                typeof item === 'object' &&
-                ['agentMessage', 'agent_message'].includes(item.type ?? '') &&
-                item.phase === 'final_answer',
-            )
-            .map((item) => item.text)
-            .filter((text): text is string => typeof text === 'string')
+      const finalItems = Array.isArray(turn?.items)
+        ? turn.items.filter(
+            (
+              item,
+            ): item is {
+              type?: string;
+              text: string;
+              phase?: string | null;
+              moderation?: { moderated?: unknown } | null;
+            } =>
+              Boolean(item) &&
+              typeof item === 'object' &&
+              ['agentMessage', 'agent_message'].includes(item.type ?? '') &&
+              item.phase === 'final_answer' &&
+              typeof item.text === 'string',
+          )
         : undefined;
-      const finalMessage = itemMessages?.at(-1) ?? waiter.messages.at(-1);
+      const finalMessage = finalItems?.at(-1)?.text ?? waiter.messages.at(-1);
       if (finalMessage === undefined) {
         waiter.interrupt.interruptSent = true;
         this.rejectTurn(threadId, new Error('Codex returned no final translation'));
         return;
       }
+      const moderated =
+        waiter.moderated ||
+        Boolean(finalItems?.some((item) => item.moderation?.moderated === true));
       waiter.interrupt.interruptSent = true;
       waiter.settled = true;
       clearTimeout(waiter.timer);
       waiter.removeAbortListener?.();
       this.turns.delete(threadId);
-      waiter.resolve({ content: finalMessage, usage: waiter.usage });
+      waiter.resolve(
+        moderated
+          ? { content: finalMessage, usage: waiter.usage, moderated: true }
+          : { content: finalMessage, usage: waiter.usage },
+      );
     }
   }
 
   private handleServerRequest(message: JsonRpcMessage): void {
     const method = message.method ?? '';
     let response: JsonRpcMessage;
-    if (method.includes('requestApproval')) {
+    if (method === 'applyPatchApproval' || method === 'execCommandApproval') {
+      response = {
+        id: message.id,
+        result: { decision: 'denied' },
+      };
+    } else if (method.includes('requestApproval')) {
       response = {
         id: message.id,
         result:
@@ -818,22 +1016,27 @@ export class CodexAppServerClient implements StructuredRunner {
   private waitForTurn(
     threadId: string,
     options: TextRunOptions,
-    interrupt: TurnInterruptState = { interruptRequested: false, interruptSent: false },
+    interrupt: TurnInterruptState = {
+      interruptRequested: false,
+      interruptSent: false,
+      turnStartSettled: false,
+    },
   ): Promise<TextRunResult> {
     return new Promise<TextRunResult>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.requestTurnInterrupt(threadId, interrupt);
-        this.rejectTurn(threadId, new Error('Codex generation timed out'));
+        this.rejectTurn(threadId, new CodexTurnTimeoutError());
       }, this.config.requestTimeoutMs);
       const abort = () => {
         this.requestTurnInterrupt(threadId, interrupt);
-        this.rejectTurn(threadId, new Error('Codex generation was cancelled'));
+        this.rejectTurn(threadId, new CodexCancelledError());
       };
       const removeAbortListener = options.signal
         ? () => options.signal?.removeEventListener('abort', abort)
         : undefined;
       this.turns.set(threadId, {
         messages: [],
+        moderated: false,
         streamingItemIds: new Set<string>(),
         onDelta: options.onDelta,
         removeAbortListener,
@@ -857,20 +1060,31 @@ export class CodexAppServerClient implements StructuredRunner {
       return;
     }
     state.turnId = turnId;
-    if (state.interruptRequested && !state.interruptSent) {
-      state.interruptSent = true;
-      void this.request('turn/interrupt', { threadId, turnId }, 5_000).catch(() => undefined);
-    }
+    void this.flushTurnInterrupt(threadId, state);
   }
 
-  private requestTurnInterrupt(threadId: string, state: TurnInterruptState): void {
+  private requestTurnInterrupt(threadId: string, state: TurnInterruptState): Promise<void> {
     state.interruptRequested = true;
-    if (state.turnId && !state.interruptSent) {
-      state.interruptSent = true;
-      void this.request('turn/interrupt', { threadId, turnId: state.turnId }, 5_000).catch(
-        () => undefined,
-      );
+    return this.flushTurnInterrupt(threadId, state);
+  }
+
+  private flushTurnInterrupt(threadId: string, state: TurnInterruptState): Promise<void> {
+    if (state.interruptPromise) {
+      return state.interruptPromise;
     }
+    if (!state.interruptRequested || state.interruptSent || !state.turnId) {
+      return Promise.resolve();
+    }
+    state.interruptSent = true;
+    state.interruptPromise = this.request(
+      'turn/interrupt',
+      { threadId, turnId: state.turnId },
+      5_000,
+    ).then(
+      () => undefined,
+      () => undefined,
+    );
+    return state.interruptPromise;
   }
 
   private rejectTurn(threadId: string, error: Error): void {
@@ -1006,11 +1220,19 @@ export function resolveGpt56Model(
 }
 
 export function assertReasoningEffortSupported(model: CodexModel, effort: string): void {
-  if (model.supportedReasoningEfforts.length === 0) {
+  const normalized = effort.trim().toLowerCase();
+  const supported = model.supportedReasoningEfforts
+    .map((entry) => entry.reasoningEffort.trim())
+    .filter((value) => value.length > 0);
+  if (supported.length === 0) {
+    if (!normalized) {
+      throw new ModelUnavailableError(
+        'Reasoning effort "' + effort + '" is not supported by ' + model.id,
+      );
+    }
     return;
   }
-  const supported = model.supportedReasoningEfforts.map((entry) => entry.reasoningEffort);
-  if (!supported.some((value) => value.toLowerCase() === effort.toLowerCase())) {
+  if (!normalized || !supported.some((value) => value.toLowerCase() === normalized)) {
     throw new ModelUnavailableError(
       'Reasoning effort "' +
         effort +
@@ -1020,6 +1242,132 @@ export function assertReasoningEffortSupported(model: CodexModel, effort: string
         supported.join(', '),
     );
   }
+}
+
+function toTurnInputItem(part: GenerationInputPart): Record<string, unknown> {
+  if (part.type === 'text') {
+    return { type: 'text', text: part.text };
+  }
+  return part.detail !== undefined
+    ? { type: 'image', url: part.url, detail: part.detail }
+    : { type: 'image', url: part.url };
+}
+
+function throwIfCallerAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new CodexCancelledError();
+  }
+}
+
+function raceWithCallerAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(new CodexCancelledError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const finish = (operation: () => void) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      operation();
+    };
+    const onAbort = () => finish(() => reject(new CodexCancelledError()));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => finish(() => resolve(value)),
+      (error: unknown) => finish(() => reject(error)),
+    );
+    if (signal.aborted) {
+      onAbort();
+    }
+  });
+}
+
+function parseCodexErrorInfo(
+  info: unknown,
+): { kind: string; httpStatusCode?: number } | null {
+  if (typeof info === 'string' && info.trim()) {
+    return { kind: info.trim() };
+  }
+  if (info && typeof info === 'object' && !Array.isArray(info)) {
+    const entries = Object.entries(info as Record<string, unknown>);
+    if (entries.length === 1 && entries[0]) {
+      const [kind, payload] = entries[0];
+      let httpStatusCode: number | undefined;
+      if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+        const record = payload as Record<string, unknown>;
+        const rawCode = record.httpStatusCode ?? record.http_status_code;
+        if (
+          typeof rawCode === 'number' &&
+          Number.isInteger(rawCode) &&
+          rawCode >= 400 &&
+          rawCode <= 599
+        ) {
+          httpStatusCode = rawCode;
+        }
+      }
+      return {
+        kind: kind.trim(),
+        ...(httpStatusCode !== undefined ? { httpStatusCode } : {}),
+      };
+    }
+  }
+  return null;
+}
+
+function mapTurnError(rawError: unknown, fallbackMessage: string): Error {
+  const detail =
+    rawError && typeof rawError === 'object' && !Array.isArray(rawError)
+      ? (rawError as { message?: unknown; codexErrorInfo?: unknown })
+      : undefined;
+  const explicitMessage =
+    typeof detail?.message === 'string' && detail.message.trim()
+      ? sanitizePublicErrorMessage(detail.message)
+      : undefined;
+  const info = parseCodexErrorInfo(detail?.codexErrorInfo);
+  if (!info || !info.kind) {
+    return new Error(explicitMessage ?? fallbackMessage);
+  }
+  const lower = info.kind.toLowerCase();
+  if (lower === 'contextwindowexceeded') {
+    return new CodexContextLengthError(explicitMessage);
+  }
+  if (
+    lower === 'ratelimitexceeded' ||
+    lower === 'usagelimitexceeded' ||
+    lower === 'sessionbudgetexceeded' ||
+    /spendlimitexceeded/i.test(info.kind)
+  ) {
+    return new CodexRateLimitError(explicitMessage);
+  }
+  if (lower === 'unauthorized') {
+    return new CodexAuthenticationError(explicitMessage);
+  }
+  if (
+    lower === 'cyberpolicy' ||
+    lower === 'biopolicy' ||
+    lower === 'misalignmentpolicyviolation' ||
+    lower === 'inferencehookdenied'
+  ) {
+    return new CodexPolicyError(explicitMessage);
+  }
+  if (
+    lower === 'serveroverloaded' ||
+    lower === 'flexunavailable' ||
+    lower === 'internalservererror' ||
+    lower === 'httpconnectionfailed' ||
+    lower === 'responsetoomanyfailedattempts' ||
+    /responsestream/i.test(info.kind)
+  ) {
+    return new CodexUpstreamError(explicitMessage, info.httpStatusCode);
+  }
+  return new Error(explicitMessage ?? fallbackMessage);
 }
 
 function combineInstructions(

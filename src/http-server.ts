@@ -2,17 +2,38 @@ import { randomUUID } from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AppConfig } from './config.js';
 import { tokenMatches } from './auth.js';
-import { ModelUnavailableError, UnsupportedModelError } from './app-server-client.js';
 import {
+  CodexAuthenticationError,
+  CodexCancelledError,
+  CodexContextLengthError,
+  CodexPolicyError,
+  CodexProtocolError,
+  CodexRateLimitError,
+  CodexRequestTimeoutError,
+  CodexTurnTimeoutError,
+  CodexUpstreamError,
+  ModelUnavailableError,
+  UnsupportedModelError,
+} from './app-server-client.js';
+import {
+  GenerationCancelledError,
+  GenerationQueueFullError,
   GenerationService,
   normalizeReasoningEffort,
   type PreparedGeneration,
 } from './generation-service.js';
+import { ImageInputError } from './image-input.js';
 import { sanitizePublicErrorMessage } from './sanitize.js';
-import { InputError, TranslationService } from './translation-service.js';
+import {
+  InputError,
+  TranslationQueueFullError,
+  TranslationService,
+} from './translation-service.js';
 import type {
   CodexModel,
   RequestedReasoning,
+  ResponseFormatSpec,
+  StructuredOutputFormat,
   TokenUsage,
   TranslationRequest,
 } from './types.js';
@@ -28,6 +49,11 @@ interface StatusProvider {
 
 type JsonObject = Record<string, unknown>;
 
+interface ValidatedRequestMetadata {
+  advisoryParameters: string[];
+  responseFormat?: ResponseFormatSpec;
+}
+
 class PayloadTooLargeError extends Error {
   constructor(message = 'Request body is too large') {
     super(message);
@@ -42,8 +68,26 @@ class RequestTimeoutError extends Error {
   }
 }
 
+class UnsupportedMediaTypeError extends Error {
+  constructor(message = 'Content-Type must be application/json') {
+    super(message);
+    this.name = 'UnsupportedMediaTypeError';
+  }
+}
+
+class ModelNotFoundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ModelNotFoundError';
+  }
+}
+
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const LOOPBACK_HOST_PATTERN = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?$/i;
+const MAX_TRANSLATE_BODY_LIMIT_BYTES = 1_048_576;
+const SCHEMA_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const MAX_JSON_SCHEMA_BYTES = 65_536;
+const MAX_JSON_SCHEMA_DEPTH = 16;
 
 export function createHttpServer(
   config: AppConfig,
@@ -53,6 +97,9 @@ export function createHttpServer(
   generations: GenerationService,
 ): http.Server {
   const extraSecrets = localToken ? [localToken] : [];
+  const maxConcurrentBodyReads = Math.max(4, config.maxConcurrentGenerations * 2);
+  let activeBodyReads = 0;
+
   const server = http.createServer((request, response) => {
     void route(request, response).catch((error) =>
       sendError(response, error, extraSecrets, request),
@@ -63,16 +110,42 @@ export function createHttpServer(
   server.keepAliveTimeout = 5_000;
   return server;
 
+  async function readBoundedObject(
+    request: IncomingMessage,
+    limit: number,
+    timeoutMs: number,
+  ): Promise<JsonObject> {
+    if (activeBodyReads >= maxConcurrentBodyReads) {
+      throw new GenerationQueueFullError();
+    }
+    activeBodyReads += 1;
+    try {
+      return await readObject(request, limit, timeoutMs);
+    } finally {
+      activeBodyReads = Math.max(0, activeBodyReads - 1);
+    }
+  }
+
   async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
     if (!isAllowedLoopbackHost(request.headers.host)) {
       sendJson(response, 403, {
-        error: { message: 'Forbidden Host header', type: 'forbidden_error' },
+        error: {
+          message: 'Forbidden Host header',
+          type: 'forbidden_error',
+          param: null,
+          code: 'forbidden_host',
+        },
       });
       return;
     }
     if (request.headers.origin !== undefined && !isAllowedLoopbackOrigin(request.headers.origin)) {
       sendJson(response, 403, {
-        error: { message: 'Forbidden Origin header', type: 'forbidden_error' },
+        error: {
+          message: 'Forbidden Origin header',
+          type: 'forbidden_error',
+          param: null,
+          code: 'forbidden_origin',
+        },
       });
       return;
     }
@@ -83,7 +156,12 @@ export function createHttpServer(
       secFetchSite.split(',').some((value) => value.trim().toLowerCase() === 'cross-site')
     ) {
       sendJson(response, 403, {
-        error: { message: 'Cross-site browser requests are forbidden', type: 'forbidden_error' },
+        error: {
+          message: 'Cross-site browser requests are forbidden',
+          type: 'forbidden_error',
+          param: null,
+          code: 'cross_site_forbidden',
+        },
       });
       return;
     }
@@ -94,7 +172,7 @@ export function createHttpServer(
     if (method === 'GET' && pathname === '/') {
       sendJson(response, 200, {
         name: 'Codex Bridge',
-        compatibility: 'OpenAI-compatible text subset',
+        compatibility: 'OpenAI-compatible text-output and vision-input subset',
         endpoints: [
           '/health',
           '/v1/models',
@@ -123,7 +201,12 @@ export function createHttpServer(
         response,
         401,
         {
-          error: { message: 'Missing or invalid local bearer token', type: 'authentication_error' },
+          error: {
+            message: 'Missing or invalid local bearer token',
+            type: 'authentication_error',
+            param: null,
+            code: 'invalid_api_key',
+          },
         },
         { 'WWW-Authenticate': 'Bearer' },
       );
@@ -145,19 +228,23 @@ export function createHttpServer(
       const normalized = requestedId.toLowerCase();
       const model = models.find((entry) => entry.id.toLowerCase() === normalized);
       if (!model) {
-        throw new UnsupportedModelError(requestedId, models.map((entry) => entry.id));
+        throw new ModelNotFoundError(
+          new UnsupportedModelError(requestedId, models.map((entry) => entry.id)).message,
+        );
       }
       sendJson(response, 200, toModelResponse(model));
       return;
     }
 
     if (method === 'POST' && (pathname === '/translate' || pathname === '/v1/translate')) {
+      validateJsonContentType(request);
       const body = await readJson<TranslationRequest>(
         request,
-        config.bodyLimitBytes,
+        Math.min(config.bodyLimitBytes, MAX_TRANSLATE_BODY_LIMIT_BYTES),
         config.requestTimeoutMs,
       );
-      const result = await translations.translate(body);
+      const abortController = requestAbortController(request, response);
+      const result = await translations.translate(body, abortController.signal);
       const isSingle = typeof body.text === 'string';
       sendJson(response, 200, {
         translation: isSingle ? result.translations[0] : undefined,
@@ -171,46 +258,71 @@ export function createHttpServer(
     }
 
     if (method === 'POST' && pathname === '/v1/chat/completions') {
-      const body = await readObject(request, config.bodyLimitBytes, config.requestTimeoutMs);
-      const advisoryParameters = validateChatRequest(body);
+      validateJsonContentType(request);
+      const body = await readBoundedObject(request, config.bodyLimitBytes, config.requestTimeoutMs);
+      const { advisoryParameters, responseFormat } = validateChatRequest(body);
       const reasoning = parseChatReasoning(body);
-      const prepared = await generations.prepareChat(body.messages, body.model, reasoning);
+      const abortController = requestAbortController(request, response);
+      const prepared = await generations.prepareChat(body.messages, body.model, reasoning, {
+        signal: abortController.signal,
+        ...(responseFormat !== undefined ? { responseFormat } : {}),
+      });
       setAdvisoryParametersHeader(response, advisoryParameters);
       setReasoningHeaders(response, prepared);
+      setImageHeaders(response, prepared);
       if (body.stream === true) {
         await streamChatCompletion(
-          request,
           response,
           config,
           generations,
           prepared,
           body,
           extraSecrets,
+          abortController,
         );
       } else {
-        const abortController = requestAbortController(request, response);
         const result = await generations.generate(prepared, { signal: abortController.signal });
-        sendChatCompletion(response, result.content, result.model, result.usage);
+        sendChatCompletion(
+          response,
+          result.content,
+          result.model,
+          result.usage,
+          result.moderated === true,
+        );
       }
       return;
     }
 
     if (method === 'POST' && pathname === '/v1/responses') {
-      const body = await readObject(request, config.bodyLimitBytes, config.requestTimeoutMs);
-      const advisoryParameters = validateResponsesRequest(body);
+      validateJsonContentType(request);
+      const body = await readBoundedObject(request, config.bodyLimitBytes, config.requestTimeoutMs);
+      const { advisoryParameters, responseFormat } = validateResponsesRequest(body);
       const reasoning = parseResponsesReasoning(body);
+      const abortController = requestAbortController(request, response);
       const prepared = await generations.prepareResponse(
         body.input,
         body.instructions,
         body.model,
         reasoning,
+        {
+          signal: abortController.signal,
+          ...(responseFormat !== undefined ? { responseFormat } : {}),
+        },
       );
       setAdvisoryParametersHeader(response, advisoryParameters);
       setReasoningHeaders(response, prepared);
+      setImageHeaders(response, prepared);
       if (body.stream === true) {
-        await streamResponse(request, response, config, generations, prepared, body, extraSecrets);
+        await streamResponse(
+          response,
+          config,
+          generations,
+          prepared,
+          body,
+          extraSecrets,
+          abortController,
+        );
       } else {
-        const abortController = requestAbortController(request, response);
         const result = await generations.generate(prepared, { signal: abortController.signal });
         const ids = responseIds();
         sendJson(
@@ -222,6 +334,7 @@ export function createHttpServer(
             result.content,
             body,
             prepared.reasoningEffort,
+            prepared.responseFormat,
             'completed',
             result.usage,
           ),
@@ -231,7 +344,12 @@ export function createHttpServer(
     }
 
     sendJson(response, 404, {
-      error: { message: 'Route not found', type: 'not_found_error' },
+      error: {
+        message: 'Route not found',
+        type: 'not_found_error',
+        param: null,
+        code: 'not_found',
+      },
     });
   }
 }
@@ -269,6 +387,18 @@ export async function shutdownServer(
     }
   }
   await closed;
+}
+
+function validateJsonContentType(request: IncomingMessage): void {
+  const header = request.headers['content-type'];
+  if (header === undefined) {
+    return;
+  }
+  const raw = Array.isArray(header) ? header[0] : header;
+  const mediaType = raw?.split(';', 1)[0]?.trim().toLowerCase();
+  if (mediaType !== 'application/json') {
+    throw new UnsupportedMediaTypeError();
+  }
 }
 
 async function readObject(
@@ -364,7 +494,7 @@ async function readJson<T>(
   }
 }
 
-function validateChatRequest(body: JsonObject): string[] {
+function validateChatRequest(body: JsonObject): ValidatedRequestMetadata {
   validateStream(body.stream);
   const advisoryParameters = validateAdvisoryParameters(body, [
     ['max_tokens', 'positiveInteger'],
@@ -395,16 +525,38 @@ function validateChatRequest(body: JsonObject): string[] {
   ) {
     throw new InputError('parallel_tool_calls is not supported');
   }
+  if (
+    body.presence_penalty !== undefined &&
+    body.presence_penalty !== null &&
+    body.presence_penalty !== 0
+  ) {
+    throw new InputError('presence_penalty is not supported');
+  }
+  if (
+    body.frequency_penalty !== undefined &&
+    body.frequency_penalty !== null &&
+    body.frequency_penalty !== 0
+  ) {
+    throw new InputError('frequency_penalty is not supported');
+  }
+  if (body.logprobs !== undefined && body.logprobs !== null && body.logprobs !== false) {
+    throw new InputError('logprobs is not supported');
+  }
+  if (
+    body.stop !== undefined &&
+    body.stop !== null &&
+    (!Array.isArray(body.stop) || body.stop.length > 0)
+  ) {
+    throw new InputError('stop is not supported');
+  }
+  validateUser(body.user);
+  validateMetadata(body.metadata);
   rejectPresent(body, [
     'functions',
     'function_call',
     'audio',
-    'stop',
-    'presence_penalty',
-    'frequency_penalty',
     'seed',
     'logit_bias',
-    'logprobs',
     'top_logprobs',
     'verbosity',
     'service_tier',
@@ -422,6 +574,7 @@ function validateChatRequest(body: JsonObject): string[] {
       Array.isArray(options) ||
       Object.keys(options).some((key) => key !== 'include_usage') ||
       ((options as JsonObject).include_usage !== undefined &&
+        (options as JsonObject).include_usage !== null &&
         typeof (options as JsonObject).include_usage !== 'boolean')
     ) {
       throw new InputError('stream_options supports only include_usage');
@@ -436,24 +589,19 @@ function validateChatRequest(body: JsonObject): string[] {
       throw new InputError('Only text output is supported');
     }
   }
-  if (body.response_format !== undefined && body.response_format !== null) {
-    const format = body.response_format;
-    if (
-      !format ||
-      typeof format !== 'object' ||
-      Array.isArray(format) ||
-      (format as JsonObject).type !== 'text'
-    ) {
-      throw new InputError('Only text response_format is supported');
-    }
-  }
-  return advisoryParameters;
+  const responseFormat = parseResponseFormat(body.response_format);
+  return {
+    advisoryParameters,
+    ...(responseFormat !== undefined ? { responseFormat } : {}),
+  };
 }
 
-function validateResponsesRequest(body: JsonObject): string[] {
+function validateResponsesRequest(body: JsonObject): ValidatedRequestMetadata {
   validateStream(body.stream);
   const advisoryParameters = validateAdvisoryParameters(body, [
     ['max_output_tokens', 'positiveInteger'],
+    ['temperature', 'temperature'],
+    ['top_p', 'probability'],
   ]);
   if (!Object.hasOwn(body, 'input')) {
     throw new InputError('input is required');
@@ -471,11 +619,7 @@ function validateResponsesRequest(body: JsonObject): string[] {
   ) {
     throw new InputError('Tool calling is not supported');
   }
-  if (
-    body.tool_choice !== undefined &&
-    body.tool_choice !== null &&
-    body.tool_choice !== 'none'
-  ) {
+  if (body.tool_choice !== undefined && body.tool_choice !== null && body.tool_choice !== 'none') {
     throw new InputError('Only tool_choice="none" is supported');
   }
   if (
@@ -485,42 +629,177 @@ function validateResponsesRequest(body: JsonObject): string[] {
   ) {
     throw new InputError('parallel_tool_calls is not supported');
   }
-  if (body.truncation !== undefined && body.truncation !== 'disabled') {
+  if (
+    body.truncation !== undefined &&
+    body.truncation !== null &&
+    body.truncation !== 'disabled'
+  ) {
     throw new InputError('Only truncation="disabled" is supported');
   }
+  validateUser(body.user);
   validateMetadata(body.metadata);
   rejectPresent(body, [
     'previous_response_id',
     'conversation',
     'prompt',
     'max_tool_calls',
-    'temperature',
-    'top_p',
     'service_tier',
   ]);
+  let responseFormat: ResponseFormatSpec | undefined;
   if (body.text !== undefined && body.text !== null) {
     const text = body.text;
     if (!text || typeof text !== 'object' || Array.isArray(text)) {
-      throw new InputError('text must be an object');
+      throw new InputError('text must be an object or null');
     }
-    const format = (text as JsonObject).format;
-    if (format !== undefined) {
-      if (
-        !format ||
-        typeof format !== 'object' ||
-        Array.isArray(format) ||
-        (format as JsonObject).type !== 'text'
-      ) {
-        throw new InputError('Only plain text responses are supported');
+    const textObj = text as JsonObject;
+    assertOnlyFields(textObj, ['format'], 'text');
+    responseFormat = parseTextFormat(textObj.format);
+  }
+  return {
+    advisoryParameters,
+    ...(responseFormat !== undefined ? { responseFormat } : {}),
+  };
+}
+
+function parseResponseFormat(value: unknown): ResponseFormatSpec | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new InputError('response_format must be an object or null');
+  }
+  const format = value as JsonObject;
+  if (format.type === 'text') {
+    assertOnlyFields(format, ['type'], 'response_format');
+    return { type: 'text' };
+  }
+  if (format.type === 'json_object') {
+    throw new InputError(
+      'response_format type="json_object" is not supported; use type="json_schema" instead',
+    );
+  }
+  if (format.type === 'json_schema') {
+    assertOnlyFields(format, ['type', 'json_schema'], 'response_format');
+    const jsonSchema = format.json_schema;
+    if (!jsonSchema || typeof jsonSchema !== 'object' || Array.isArray(jsonSchema)) {
+      throw new InputError('response_format.json_schema must be an object');
+    }
+    const spec = jsonSchema as JsonObject;
+    assertOnlyFields(spec, ['name', 'schema', 'strict', 'description'], 'response_format.json_schema');
+    return parseJsonSchemaSpec(spec, 'response_format.json_schema');
+  }
+  throw new InputError('response_format.type must be "text" or "json_schema"');
+}
+
+function parseTextFormat(value: unknown): ResponseFormatSpec | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new InputError('text.format must be an object or null');
+  }
+  const format = value as JsonObject;
+  if (format.type === 'text') {
+    assertOnlyFields(format, ['type'], 'text.format');
+    return { type: 'text' };
+  }
+  if (format.type === 'json_object') {
+    throw new InputError(
+      'text.format type="json_object" is not supported; use type="json_schema" instead',
+    );
+  }
+  if (format.type === 'json_schema') {
+    assertOnlyFields(format, ['type', 'name', 'schema', 'strict', 'description'], 'text.format');
+    return parseJsonSchemaSpec(format, 'text.format');
+  }
+  throw new InputError('text.format.type must be "text" or "json_schema"');
+}
+
+function parseJsonSchemaSpec(raw: JsonObject, field: string): StructuredOutputFormat {
+  if (typeof raw.name !== 'string' || !SCHEMA_NAME_PATTERN.test(raw.name)) {
+    throw new InputError(
+      field + '.name must contain 1-64 ASCII letters, digits, underscores, or hyphens',
+    );
+  }
+  const schema = raw.schema;
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+    throw new InputError(field + '.schema must be a JSON Schema object');
+  }
+  assertMaxJsonDepth(schema, MAX_JSON_SCHEMA_DEPTH, field + '.schema');
+  if (Buffer.byteLength(JSON.stringify(schema), 'utf8') > MAX_JSON_SCHEMA_BYTES) {
+    throw new InputError(
+      field + '.schema exceeds the ' + MAX_JSON_SCHEMA_BYTES + ' byte size limit',
+    );
+  }
+  if (raw.strict === false) {
+    throw new InputError(
+      field + '.strict=false is not supported; Codex App Server enforces strict JSON schema output',
+    );
+  }
+  if (raw.strict !== undefined && raw.strict !== null && raw.strict !== true) {
+    throw new InputError(field + '.strict must be true or null');
+  }
+  if (raw.description !== undefined && raw.description !== null) {
+    if (typeof raw.description !== 'string' || raw.description.length > 1024) {
+      throw new InputError(
+        field + '.description must be a string of at most 1024 characters or null',
+      );
+    }
+  }
+  return {
+    type: 'json_schema',
+    name: raw.name,
+    schema: schema as Record<string, unknown>,
+    strict: true,
+    ...(typeof raw.description === 'string' ? { description: raw.description } : {}),
+  };
+}
+
+function assertMaxJsonDepth(value: unknown, maxDepth: number, field: string): void {
+  const stack: Array<{ node: unknown; depth: number }> = [{ node: value, depth: 1 }];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current || current.node === null || typeof current.node !== 'object') {
+      continue;
+    }
+    if (current.depth > maxDepth) {
+      throw new InputError(field + ' exceeds the maximum nesting depth of ' + maxDepth);
+    }
+    const children = Array.isArray(current.node)
+      ? current.node
+      : Object.values(current.node as Record<string, unknown>);
+    for (const child of children) {
+      if (child !== null && typeof child === 'object') {
+        stack.push({ node: child, depth: current.depth + 1 });
       }
     }
   }
-  return advisoryParameters;
+}
+
+function assertOnlyFields(
+  value: JsonObject,
+  allowedFields: readonly string[],
+  field: string,
+): void {
+  const allowed = new Set(allowedFields);
+  const unsupported = Object.keys(value).find((key) => !allowed.has(key));
+  if (unsupported) {
+    throw new InputError(field + '.' + unsupported + ' is not supported');
+  }
 }
 
 function validateStream(value: unknown): void {
-  if (value !== undefined && typeof value !== 'boolean') {
-    throw new InputError('stream must be a boolean');
+  if (value !== undefined && value !== null && typeof value !== 'boolean') {
+    throw new InputError('stream must be a boolean or null');
+  }
+}
+
+function validateUser(value: unknown): void {
+  if (value === undefined || value === null) {
+    return;
+  }
+  if (typeof value !== 'string' || value.length > 256) {
+    throw new InputError('user must be a string of at most 256 characters or null');
   }
 }
 
@@ -629,11 +908,18 @@ function setReasoningHeaders(response: ServerResponse, prepared: PreparedGenerat
   }
 }
 
+function setImageHeaders(response: ServerResponse, prepared: PreparedGeneration): void {
+  if (prepared.imageDetailFallback) {
+    response.setHeader('X-Codex-Bridge-Image-Detail-Fallback', prepared.imageDetailFallback);
+  }
+}
+
 function sendChatCompletion(
   response: ServerResponse,
   content: string,
   model: string,
   usage: TokenUsage | null,
+  moderated = false,
 ): void {
   sendJson(response, 200, {
     id: 'chatcmpl-' + randomUUID(),
@@ -645,7 +931,7 @@ function sendChatCompletion(
         index: 0,
         message: { role: 'assistant', content, refusal: null, annotations: [] },
         logprobs: null,
-        finish_reason: 'stop',
+        finish_reason: moderated ? 'content_filter' : 'stop',
       },
     ],
     usage: toChatUsage(usage),
@@ -659,17 +945,16 @@ function sseMaxBufferedBytes(config: AppConfig): number {
 }
 
 async function streamChatCompletion(
-  request: IncomingMessage,
   response: ServerResponse,
   config: AppConfig,
   generations: GenerationService,
   prepared: PreparedGeneration,
   requestBody: JsonObject,
   extraSecrets: readonly string[],
+  abortController: AbortController,
 ): Promise<void> {
   const id = 'chatcmpl-' + randomUUID();
   const created = Math.floor(Date.now() / 1000);
-  const abortController = requestAbortController(request, response);
   const includeUsage =
     (requestBody.stream_options as JsonObject | undefined)?.include_usage === true;
   const maxBufferedBytes = sseMaxBufferedBytes(config);
@@ -686,6 +971,7 @@ async function streamChatCompletion(
           prepared.model.id,
           { role: 'assistant', content: '' },
           null,
+          includeUsage,
           abortController.signal,
           config.requestTimeoutMs,
         );
@@ -699,6 +985,7 @@ async function streamChatCompletion(
           prepared.model.id,
           { content: delta },
           null,
+          includeUsage,
           maxBufferedBytes,
         );
       },
@@ -712,6 +999,7 @@ async function streamChatCompletion(
         result.model,
         { content: result.content },
         null,
+        includeUsage,
         abortController.signal,
         config.requestTimeoutMs,
       );
@@ -725,7 +1013,8 @@ async function streamChatCompletion(
       created,
       result.model,
       {},
-      'stop',
+      result.moderated === true ? 'content_filter' : 'stop',
+      includeUsage,
       abortController.signal,
       config.requestTimeoutMs,
     );
@@ -773,6 +1062,7 @@ function chatChunkPayload(
   model: string,
   delta: JsonObject,
   finishReason: string | null,
+  includeUsage: boolean,
 ): JsonObject {
   return {
     id,
@@ -780,6 +1070,7 @@ function chatChunkPayload(
     created,
     model,
     choices: [{ index: 0, delta, logprobs: null, finish_reason: finishReason }],
+    ...(includeUsage ? { usage: null } : {}),
   };
 }
 
@@ -790,11 +1081,12 @@ function writeChatChunk(
   model: string,
   delta: JsonObject,
   finishReason: string | null,
+  includeUsage: boolean,
   maxBufferedBytes: number,
 ): void {
   writeSseData(
     response,
-    chatChunkPayload(id, created, model, delta, finishReason),
+    chatChunkPayload(id, created, model, delta, finishReason, includeUsage),
     maxBufferedBytes,
   );
 }
@@ -806,28 +1098,28 @@ async function writeChatChunkAsync(
   model: string,
   delta: JsonObject,
   finishReason: string | null,
+  includeUsage: boolean,
   signal: AbortSignal,
   timeoutMs: number,
 ): Promise<void> {
   await writeSseDataAsync(
     response,
-    chatChunkPayload(id, created, model, delta, finishReason),
+    chatChunkPayload(id, created, model, delta, finishReason, includeUsage),
     signal,
     timeoutMs,
   );
 }
 
 async function streamResponse(
-  request: IncomingMessage,
   response: ServerResponse,
   config: AppConfig,
   generations: GenerationService,
   prepared: PreparedGeneration,
   requestBody: JsonObject,
   extraSecrets: readonly string[],
+  abortController: AbortController,
 ): Promise<void> {
   const ids = responseIds();
-  const abortController = requestAbortController(request, response);
   const maxBufferedBytes = sseMaxBufferedBytes(config);
   let sequence = 0;
   let streamed = '';
@@ -861,6 +1153,7 @@ async function streamResponse(
             '',
             requestBody,
             prepared.reasoningEffort,
+            prepared.responseFormat,
             'in_progress',
             null,
           ),
@@ -872,6 +1165,7 @@ async function streamResponse(
             '',
             requestBody,
             prepared.reasoningEffort,
+            prepared.responseFormat,
             'in_progress',
             null,
           ),
@@ -935,6 +1229,7 @@ async function streamResponse(
         result.content,
         requestBody,
         prepared.reasoningEffort,
+        prepared.responseFormat,
         'completed',
         result.usage,
       ),
@@ -948,9 +1243,11 @@ async function streamResponse(
     }
     if (!response.destroyed && !response.writableEnded && !abortController.signal.aborted) {
       try {
+        const message = sanitizePublicErrorMessage(error, extraSecrets);
+        const code = streamErrorCode(error, message);
         eventBestEffort('error', {
-          code: 'codex_bridge_error',
-          message: sanitizePublicErrorMessage(error, extraSecrets),
+          code,
+          message,
           param: null,
         });
         eventBestEffort('response.failed', {
@@ -959,8 +1256,9 @@ async function streamResponse(
             prepared.model.id,
             requestBody,
             prepared.reasoningEffort,
-            error,
-            extraSecrets,
+            prepared.responseFormat,
+            code,
+            message,
           ),
         });
         response.end();
@@ -987,12 +1285,28 @@ function responseIds(): ResponseIds {
   };
 }
 
+function toResponseTextFormat(responseFormat: ResponseFormatSpec | undefined): JsonObject {
+  if (responseFormat?.type === 'json_schema') {
+    return {
+      type: 'json_schema',
+      name: responseFormat.name,
+      schema: responseFormat.schema,
+      strict: true,
+      ...(responseFormat.description !== undefined
+        ? { description: responseFormat.description }
+        : {}),
+    };
+  }
+  return { type: 'text' };
+}
+
 function createResponseObject(
   ids: ResponseIds,
   model: string,
   content: string,
   requestBody: JsonObject,
   reasoningEffort: string,
+  responseFormat: ResponseFormatSpec | undefined,
   status: 'in_progress' | 'completed',
   usage: TokenUsage | null,
 ): JsonObject {
@@ -1015,7 +1329,7 @@ function createResponseObject(
     reasoning: { effort: reasoningEffort, summary: null },
     store: false,
     temperature: null,
-    text: { format: { type: 'text' } },
+    text: { format: toResponseTextFormat(responseFormat) },
     tool_choice: 'none',
     tools: [],
     top_p: null,
@@ -1035,8 +1349,9 @@ function createFailedResponse(
   model: string,
   requestBody: JsonObject,
   reasoningEffort: string,
-  error: unknown,
-  extraSecrets: readonly string[],
+  responseFormat: ResponseFormatSpec | undefined,
+  code: string,
+  message: string,
 ): JsonObject {
   return {
     ...createResponseObject(
@@ -1045,12 +1360,13 @@ function createFailedResponse(
       '',
       requestBody,
       reasoningEffort,
+      responseFormat,
       'in_progress',
       null,
     ),
     status: 'failed',
     completed_at: Math.floor(Date.now() / 1000),
-    error: { code: 'codex_bridge_error', message: sanitizePublicErrorMessage(error, extraSecrets) },
+    error: { code, message },
   };
 }
 
@@ -1108,18 +1424,23 @@ function requestAbortController(
   response: ServerResponse,
 ): AbortController {
   const controller = new AbortController();
+  const abortRequest = () => {
+    if (!controller.signal.aborted) {
+      controller.abort(new GenerationCancelledError('Codex Bridge request was cancelled'));
+    }
+  };
   if (
     request.aborted ||
     (!response.writableEnded &&
       (response.closed || response.destroyed || request.socket?.destroyed === true))
   ) {
-    controller.abort();
+    abortRequest();
     return controller;
   }
-  request.once('aborted', () => controller.abort());
+  request.once('aborted', abortRequest);
   response.once('close', () => {
     if (!response.writableEnded) {
-      controller.abort();
+      abortRequest();
     }
   });
   return controller;
@@ -1187,7 +1508,7 @@ function waitForDrain(
     return Promise.resolve();
   }
   if (signal.aborted) {
-    return Promise.reject(new Error('Codex generation was cancelled'));
+    return Promise.reject(new GenerationCancelledError('Codex generation was cancelled'));
   }
   return new Promise<void>((resolve, reject) => {
     const cleanup = () => {
@@ -1206,7 +1527,7 @@ function waitForDrain(
       if (response.writableEnded) {
         resolve();
       } else {
-        reject(new Error('Codex generation was cancelled'));
+        reject(new GenerationCancelledError('Codex generation was cancelled'));
       }
     };
     const onError = (error: Error) => {
@@ -1215,7 +1536,7 @@ function waitForDrain(
     };
     const onAbort = () => {
       cleanup();
-      reject(new Error('Codex generation was cancelled'));
+      reject(new GenerationCancelledError('Codex generation was cancelled'));
     };
     const timer = setTimeout(() => {
       cleanup();
@@ -1320,11 +1641,45 @@ function toModelResponse(model: CodexModel): JsonObject {
   };
 }
 
+function streamErrorCode(error: unknown, message: string): string {
+  if (error instanceof CodexContextLengthError) {
+    return 'context_length_exceeded';
+  }
+  if (error instanceof CodexPolicyError) {
+    return 'content_filter';
+  }
+  if (
+    error instanceof CodexRateLimitError ||
+    error instanceof GenerationQueueFullError ||
+    error instanceof TranslationQueueFullError ||
+    /queue is full/i.test(message)
+  ) {
+    return 'rate_limit_exceeded';
+  }
+  if (
+    error instanceof CodexTurnTimeoutError ||
+    error instanceof CodexRequestTimeoutError ||
+    /timed out/i.test(message)
+  ) {
+    return 'timeout';
+  }
+  if (error instanceof CodexUpstreamError) {
+    return 'upstream_error';
+  }
+  return 'codex_bridge_error';
+}
+
 function streamErrorBody(error: unknown, extraSecrets: readonly string[]): JsonObject {
+  const message = sanitizePublicErrorMessage(error, extraSecrets);
+  const code = streamErrorCode(error, message);
   return {
-    message: sanitizePublicErrorMessage(error, extraSecrets),
-    type: 'codex_bridge_error',
-    code: 'codex_bridge_error',
+    message,
+    type:
+      code === 'context_length_exceeded' || code === 'content_filter'
+        ? 'invalid_request_error'
+        : 'codex_bridge_error',
+    param: null,
+    code,
   };
 }
 
@@ -1414,29 +1769,97 @@ function sendError(
   const message = sanitizePublicErrorMessage(error, extraSecrets);
   const extraHeaders: Record<string, string> = {};
   let status: number;
-  let type = 'codex_bridge_error';
-  if (error instanceof PayloadTooLargeError) {
+  let type: 'invalid_request_error' | 'codex_bridge_error' = 'codex_bridge_error';
+  let code: string;
+
+  if (error instanceof UnsupportedMediaTypeError) {
+    status = 415;
+    type = 'invalid_request_error';
+    code = 'unsupported_media_type';
+  } else if (error instanceof PayloadTooLargeError) {
     status = 413;
     type = 'invalid_request_error';
+    code = 'request_too_large';
     scheduleConnectionTeardown(request, response, extraHeaders);
   } else if (error instanceof RequestTimeoutError) {
     status = 408;
+    type = 'codex_bridge_error';
+    code = 'request_timeout';
     scheduleConnectionTeardown(request, response, extraHeaders);
+  } else if (error instanceof ImageInputError) {
+    status = error.statusCode;
+    type = error.statusCode >= 500 ? 'codex_bridge_error' : 'invalid_request_error';
+    code = error.code;
+  } else if (error instanceof ModelNotFoundError) {
+    status = 404;
+    type = 'invalid_request_error';
+    code = 'model_not_found';
+  } else if (error instanceof CodexContextLengthError) {
+    status = 400;
+    type = 'invalid_request_error';
+    code = 'context_length_exceeded';
+  } else if (error instanceof CodexPolicyError) {
+    status = 400;
+    type = 'invalid_request_error';
+    code = 'content_filter';
   } else if (error instanceof InputError || error instanceof UnsupportedModelError) {
     status = 400;
     type = 'invalid_request_error';
-  } else if (error instanceof ModelUnavailableError) {
+    code = 'invalid_request_error';
+  } else if (
+    error instanceof GenerationQueueFullError ||
+    error instanceof TranslationQueueFullError ||
+    error instanceof CodexRateLimitError
+  ) {
+    status = 429;
+    type = 'codex_bridge_error';
+    code = 'rate_limit_exceeded';
+  } else if (
+    error instanceof CodexAuthenticationError ||
+    error instanceof ModelUnavailableError
+  ) {
     status = 503;
-  } else if (/timed out/i.test(message)) {
+    type = 'codex_bridge_error';
+    code = 'service_unavailable';
+  } else if (error instanceof CodexUpstreamError) {
+    status = error.httpStatusCode === 503 ? 503 : 502;
+    type = 'codex_bridge_error';
+    code = 'upstream_error';
+  } else if (
+    error instanceof CodexTurnTimeoutError ||
+    error instanceof CodexRequestTimeoutError ||
+    /timed out/i.test(message)
+  ) {
     status = 504;
+    type = 'codex_bridge_error';
+    code = 'timeout';
+  } else if (error instanceof CodexCancelledError || error instanceof GenerationCancelledError) {
+    status = 499;
+    type = 'codex_bridge_error';
+    code = 'request_cancelled';
+  } else if (error instanceof CodexProtocolError) {
+    status = 502;
+    type = 'codex_bridge_error';
+    code = 'protocol_error';
   } else if (/not authenticated|login|unauthorized/i.test(message)) {
     status = 503;
+    type = 'codex_bridge_error';
+    code = 'service_unavailable';
   } else if (/queue is full/i.test(message)) {
     status = 429;
+    type = 'codex_bridge_error';
+    code = 'rate_limit_exceeded';
   } else {
     status = 500;
+    type = 'codex_bridge_error';
+    code = 'internal_error';
   }
-  sendJson(response, status, { error: { message, type } }, extraHeaders);
+  sendJson(
+    response,
+    status,
+    { error: { message, type, param: null, code } },
+    extraHeaders,
+  );
 }
 
 function scheduleConnectionTeardown(

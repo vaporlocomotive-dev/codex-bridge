@@ -8,7 +8,7 @@ interface CacheRecord {
 }
 
 export class TranslationCache {
-  private readonly values = new Map<string, string>();
+  private values = new Map<string, string>();
   private diskEntries = 0;
   private needsLeadingNewline = false;
   private writeChain: Promise<void> = Promise.resolve();
@@ -63,11 +63,10 @@ export class TranslationCache {
   }
 
   set(key: string, value: string): Promise<void> {
-    this.values.delete(key);
-    this.values.set(key, value);
-    this.trim();
-
     if (!this.persistent) {
+      this.values.delete(key);
+      this.values.set(key, value);
+      this.trim();
       return Promise.resolve();
     }
 
@@ -79,9 +78,17 @@ export class TranslationCache {
         mode: 0o600,
       });
       this.needsLeadingNewline = false;
+      this.values.delete(key);
+      this.values.set(key, value);
+      this.trim();
+
       this.diskEntries += 1;
       if (this.diskEntries >= this.maxEntries * 2) {
-        await this.compact();
+        const compacted = await this.compact(this.values);
+        if (compacted) {
+          this.needsLeadingNewline = false;
+          this.diskEntries = this.values.size;
+        }
       }
     });
     this.writeChain = operation.catch(() => undefined);
@@ -92,26 +99,29 @@ export class TranslationCache {
     return this.values.size;
   }
 
-  private trim(): void {
-    while (this.values.size > this.maxEntries) {
-      const oldest = this.values.keys().next().value as string | undefined;
+  private trim(values = this.values): void {
+    while (values.size > this.maxEntries) {
+      const oldest = values.keys().next().value as string | undefined;
       if (oldest === undefined) {
         return;
       }
-      this.values.delete(oldest);
+      values.delete(oldest);
     }
   }
 
-  private async compact(): Promise<void> {
+  private async compact(values: ReadonlyMap<string, string>): Promise<boolean> {
     const tempPath = this.filePath + '.tmp';
     const now = new Date().toISOString();
-    const contents = Array.from(this.values, ([key, value]) =>
+    const contents = Array.from(values, ([key, value]) =>
       JSON.stringify({ key, value, createdAt: now }),
     ).join('\n') + '\n';
-    await writeFile(tempPath, contents, { encoding: 'utf8', mode: 0o600 });
-    await rm(this.filePath, { force: true });
-    await rename(tempPath, this.filePath);
-    this.needsLeadingNewline = false;
-    this.diskEntries = this.values.size;
+    try {
+      await writeFile(tempPath, contents, { encoding: 'utf8', mode: 0o600 });
+      await rename(tempPath, this.filePath);
+      return true;
+    } catch {
+      await rm(tempPath, { force: true }).catch(() => undefined);
+      return false;
+    }
   }
 }

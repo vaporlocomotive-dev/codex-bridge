@@ -1,0 +1,66 @@
+[tools]
+node = "24"
+
+[tasks.setup]
+description = "Install dependencies from package-lock.json"
+run = "npm ci"
+run_windows = "npm.cmd ci"
+sources = ["package.json", "package-lock.json"]
+outputs = ["node_modules/.package-lock.json"]
+
+[tasks."codex:status"]
+description = "Check the Codex login status"
+depends = ["setup"]
+run = "npm run codex:status"
+run_windows = "npm.cmd run codex:status"
+
+[tasks."codex:login"]
+description = "Sign in to Codex"
+depends = ["setup"]
+raw = true
+run = "npm run codex:login"
+run_windows = "npm.cmd run codex:login"
+
+[tasks.dev]
+description = "Start the development server in watch mode"
+depends = ["setup"]
+raw = true
+run = "npm run dev"
+run_windows = "npm.cmd run dev"
+
+[tasks.start]
+description = "Build and start Codex Bridge"
+depends = ["setup"]
+raw = true
+run = "npm run build && npm start"
+run_windows = ".\\start.cmd"
+
+[tasks.typecheck]
+description = "Type-check the TypeScript sources"
+depends = ["setup"]
+run = "npm run typecheck"
+run_windows = "npm.cmd run typecheck"
+
+[tasks.test]
+description = "Run the offline test suite"
+depends = ["setup"]
+run = "npm test"
+run_windows = "npm.cmd test"
+
+[tasks.build]
+description = "Compile the TypeScript application"
+depends = ["setup"]
+run = "npm run build"
+run_windows = "npm.cmd run build"
+
+[tasks.check]
+description = "Run type-checking, tests, and a production build"
+depends = ["setup"]
+run = "npm run check"
+run_windows = "npm.cmd run check"
+
+[tasks."release:windows"]
+description = "Build the portable Windows x64 release"
+depends = ["setup"]
+run = "npm run release:windows"
+run_windows = "npm.cmd run release:windows"

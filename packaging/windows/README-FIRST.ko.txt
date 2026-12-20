@@ -106,5 +106,5 @@ data\translations.jsonl만 새 폴더로 복사할 수 있습니다. app, runtim
 - 일반 Chat/Responses 요청과 이미지 bytes·URL은 로컬 번역 캐시에 저장하거나
   로그로 남기지 않습니다.
 
-프로젝트: https://github.com/hvboq/codex-bridge
+프로젝트: https://github.com/vaporlocomotive-dev/codex-bridge
 라이선스: MIT

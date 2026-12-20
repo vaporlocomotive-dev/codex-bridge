@@ -999,7 +999,7 @@ test('refreshes unauthenticated status on subsequent getStatus and listModels ca
   assert.deepEqual(models.map((entry) => entry.id), ['gpt-5.6-sol']);
 });
 
-test('passes multimodal inputItems, input_image history, outputSchema, and 0.177.4 thread hardening', async () => {
+test('passes multimodal inputItems, input_image history, outputSchema, and 0.179.0 thread hardening', async () => {
   const client = new CodexAppServerClient(clientConfig(), () => undefined);
   const selected = normalizeGpt56Models(RAW_MODELS)[0];
   assert.ok(selected);
@@ -1088,6 +1088,14 @@ test('passes multimodal inputItems, input_image history, outputSchema, and 0.177
     'in_app_local_automation',
     'model_catalog_lookup',
     'network_proxy',
+    'external_agent_memory_import',
+    'daemon_auto_start',
+    'daemon_updates',
+    'pets',
+    'pets_creation',
+    'guardian_approval',
+    'command_sessions_world_state',
+    'recommended_plugins',
   ]) {
     assert.equal(features[flag], false, flag + ' must be disabled');
   }
@@ -1434,12 +1442,29 @@ test('maps TurnError codexErrorInfo variants and lifecycle errors to typed class
       check: (e) => e instanceof CodexRateLimitError,
     },
     {
+      via: 'error',
+      error: { message: 'Gateway spend cap', codexErrorInfo: 'gatewaySpendLimitExceeded' },
+      check: (e) => e instanceof CodexRateLimitError,
+    },
+    {
       via: 'turn/completed',
       error: { message: 'Bearer secret-token expired', codexErrorInfo: 'unauthorized' },
       check: (e) =>
         e instanceof CodexAuthenticationError &&
         !e.message.includes('secret-token') &&
         e.message.includes('[REDACTED]'),
+    },
+    {
+      via: 'turn/completed',
+      error: { message: 'Model missing', codexErrorInfo: 'modelNotFound' },
+      check: (e) => e instanceof ModelUnavailableError && /Model missing/.test(e.message),
+    },
+    {
+      via: 'error',
+      error: { codexErrorInfo: 'modelNotFound' },
+      check: (e) =>
+        e instanceof ModelUnavailableError &&
+        e.message === 'The requested Codex model is unavailable',
     },
     {
       via: 'turn/completed',
@@ -1460,6 +1485,19 @@ test('maps TurnError codexErrorInfo variants and lifecycle errors to typed class
       via: 'error',
       error: { message: 'Hook denied', codexErrorInfo: 'inferenceHookDenied' },
       check: (e) => e instanceof CodexPolicyError,
+    },
+    {
+      via: 'error',
+      error: { message: 'Too many denials', codexErrorInfo: 'tooManyDenials' },
+      check: (e) => e instanceof CodexPolicyError,
+    },
+    {
+      via: 'turn/completed',
+      error: {
+        message: 'Policy capacity unavailable',
+        codexErrorInfo: 'policyCapacityUnavailable',
+      },
+      check: (e) => e instanceof CodexUpstreamError && e.httpStatusCode === 503,
     },
     {
       via: 'turn/completed',

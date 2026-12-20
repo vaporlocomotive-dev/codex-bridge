@@ -429,6 +429,14 @@ export class CodexAppServerClient implements StructuredRunner {
             in_app_local_automation: false,
             model_catalog_lookup: false,
             network_proxy: false,
+            external_agent_memory_import: false,
+            daemon_auto_start: false,
+            daemon_updates: false,
+            pets: false,
+            pets_creation: false,
+            guardian_approval: false,
+            command_sessions_world_state: false,
+            recommended_plugins: false,
           },
         },
       },
@@ -1349,13 +1357,22 @@ function mapTurnError(rawError: unknown, fallbackMessage: string): Error {
   if (lower === 'unauthorized') {
     return new CodexAuthenticationError(explicitMessage);
   }
+  if (lower === 'modelnotfound') {
+    return new ModelUnavailableError(
+      explicitMessage ?? 'The requested Codex model is unavailable',
+    );
+  }
   if (
     lower === 'cyberpolicy' ||
     lower === 'biopolicy' ||
     lower === 'misalignmentpolicyviolation' ||
-    lower === 'inferencehookdenied'
+    lower === 'inferencehookdenied' ||
+    lower === 'toomanydenials'
   ) {
     return new CodexPolicyError(explicitMessage);
+  }
+  if (lower === 'policycapacityunavailable') {
+    return new CodexUpstreamError(explicitMessage, 503);
   }
   if (
     lower === 'serveroverloaded' ||

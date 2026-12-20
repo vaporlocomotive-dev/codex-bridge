@@ -183,7 +183,7 @@ test(
       fakeCodex,
       [
         "console.log('WARNING: failed to clean up stale arg0 temp dirs');",
-        "console.log('codex-cli 0.177.4');",
+        "console.log('codex-cli 0.179.0');",
       ].join('\n'),
       'utf8',
     );
@@ -217,7 +217,7 @@ test(
         '$ErrorActionPreference = "Stop"',
         `$bundledNode = '${process.execPath.replace(/'/g, "''")}'`,
         `$bundledCodex = '${fakeCodex.replace(/'/g, "''")}'`,
-        '$packageJson = [pscustomobject]@{ dependencies = [pscustomobject]@{ "@openai/codex" = "0.177.4" } }',
+        '$packageJson = [pscustomobject]@{ dependencies = [pscustomobject]@{ "@openai/codex" = "0.179.0" } }',
         versionBlock,
       ].join('\n'),
       'utf8',

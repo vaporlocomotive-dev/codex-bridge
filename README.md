@@ -52,7 +52,7 @@ Reasoning effort는 advisory가 아니라 실제 Codex turn 설정입니다. Cha
 
 ## 일반 사용자용 Windows 설치
 
-[최신 GitHub Release](https://github.com/hvboq/codex-bridge/releases/latest)에서 `CodexBridge-*-windows-x64.zip`을 받으세요.
+[최신 GitHub Release](https://github.com/vaporlocomotive-dev/codex-bridge/releases/latest)에서 `CodexBridge-*-windows-x64.zip`을 받으세요.
 
 1. ZIP을 문서 폴더처럼 쓰기 가능한 위치에 완전히 압축 해제합니다.
 2. `Start Codex Bridge.cmd`를 실행합니다.
@@ -212,7 +212,7 @@ Codex 로그인과 로컬 HTTP API Key는 서로 다른 자격 증명입니다.
 - Codex를 사용할 수 있는 ChatGPT 계정
 
 ```powershell
-git clone https://github.com/hvboq/codex-bridge.git
+git clone https://github.com/vaporlocomotive-dev/codex-bridge.git
 cd codex-bridge
 npm.cmd ci
 npm.cmd run codex:login

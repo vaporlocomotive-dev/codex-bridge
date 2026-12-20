@@ -79,5 +79,5 @@ data\translations.jsonl만 새 폴더로 복사할 수 있습니다. app, runtim
 - Codex 로그인 정보는 ZIP에 포함되지 않고 사용자 PC에 별도로 저장됩니다.
 - 일반 Chat/Responses 요청은 로컬 번역 캐시에 저장하지 않습니다.
 
-프로젝트: https://github.com/hvboq/codex-bridge
+프로젝트: https://github.com/vaporlocomotive-dev/codex-bridge
 라이선스: MIT

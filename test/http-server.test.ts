@@ -1564,6 +1564,37 @@ test('supports Structured Outputs json_schema on Chat and Responses and rejects 
       },
       match: /extra is not supported/i,
     },
+    {
+      path: '/v1/chat/completions',
+      body: {
+        response_format: {
+          type: 'json_schema',
+          json_schema: {
+            name: 'ext_ref',
+            schema: {
+              type: 'object',
+              properties: { a: { $ref: 'https://169.254.169.254/schema.json' } },
+            },
+          },
+        },
+        messages: [{ role: 'user', content: 'Hi' }],
+      },
+      match: /only supports local "#" \$ref references/i,
+    },
+    {
+      path: '/v1/responses',
+      body: {
+        input: 'Hi',
+        text: {
+          format: {
+            type: 'json_schema',
+            name: 'ext_dyn_ref',
+            schema: { $dynamicRef: 'file:///etc/passwd' },
+          },
+        },
+      },
+      match: /only supports local "#" \$dynamicRef references/i,
+    },
   ];
   for (const entry of invalidFormats) {
     const res = await authorizedFetch(base + entry.path, {
@@ -1575,6 +1606,95 @@ test('supports Structured Outputs json_schema on Chat and Responses and rejects 
     assert.match(json.error.message, entry.match);
     assert.equal(json.error.code, 'invalid_request_error');
   }
+
+  // Local $ref pointers and object properties literally named "$ref" remain allowed.
+  const localRefSchema = {
+    type: 'object',
+    properties: {
+      answer: { $ref: '#/$defs/answer' },
+      $ref: { type: 'string' },
+    },
+    $defs: { answer: { type: 'string' } },
+    required: ['answer', '$ref'],
+    additionalProperties: false,
+  };
+  const localRefRes = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      model: 'gpt-5.6-sol',
+      response_format: {
+        type: 'json_schema',
+        json_schema: { name: 'local_ref', schema: localRefSchema, strict: true },
+      },
+      messages: [{ role: 'user', content: 'JSON_SCHEMA_REPLY' }],
+    }),
+  });
+  assert.equal(localRefRes.status, 200);
+});
+
+test('fails fast on wide json_schema, oversized model names, and huge unsupported keys', async (context) => {
+  const { base } = await startFixture(context, { bodyLimitBytes: 4 * 1024 * 1024 });
+
+  // Wide shallow schema (~1.8 MiB) must be rejected fast by the lower-bound byte guard
+  const wideProperties: Record<string, unknown> = {};
+  for (let index = 0; index < 150_000; index += 1) {
+    wideProperties['k' + index] = {};
+  }
+  const widePayload = JSON.stringify({
+    model: 'gpt-5.6-sol',
+    response_format: {
+      type: 'json_schema',
+      json_schema: { name: 'wide', schema: wideProperties },
+    },
+    messages: [{ role: 'user', content: 'Hi' }],
+  });
+  const wideStart = performance.now();
+  const wideRes = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: widePayload,
+  });
+  const wideMs = performance.now() - wideStart;
+  assert.equal(wideRes.status, 400);
+  const wideJson = (await wideRes.json()) as { error: { message: string; code: string } };
+  assert.match(wideJson.error.message, /65536 byte size limit/i);
+  assert.equal(wideJson.error.code, 'invalid_request_error');
+  assert.ok(wideMs < 1_000, 'Expected fast rejection of wide schema, took ' + wideMs + 'ms');
+
+  // Oversized model name with repeated newlines must fail fast (no ReDoS) on Chat and /translate
+  const hostileModel = 'm' + '\r\n'.repeat(20_000) + 'm';
+  for (const [routePath, payload] of [
+    ['/v1/chat/completions', { model: hostileModel, messages: [{ role: 'user', content: 'Hi' }] }],
+    ['/translate', { model: hostileModel, text: 'Hello' }],
+  ] as const) {
+    const start = performance.now();
+    const res = await authorizedFetch(base + routePath, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const elapsed = performance.now() - start;
+    assert.equal(res.status, 400, routePath);
+    const json = (await res.json()) as { error: { message: string; code: string } };
+    assert.match(json.error.message, /at most 256 characters/i);
+    assert.equal(json.error.code, 'invalid_request_error');
+    assert.ok(elapsed < 500, 'Expected fast model rejection on ' + routePath + ', took ' + elapsed + 'ms');
+  }
+
+  // Huge unsupported JSON key with repeated newlines must be truncated and fail fast
+  const hostileKey = '\r\n'.repeat(20_000) + 'extra';
+  const keyStart = performance.now();
+  const keyRes = await authorizedFetch(base + '/v1/responses', {
+    method: 'POST',
+    body: JSON.stringify({
+      input: 'Hi',
+      text: { format: { type: 'text', [hostileKey]: true } },
+    }),
+  });
+  const keyElapsed = performance.now() - keyStart;
+  assert.equal(keyRes.status, 400);
+  const keyJson = (await keyRes.json()) as { error: { message: string; code: string } };
+  assert.match(keyJson.error.message, /\.\.\. is not supported$/);
+  assert.equal(keyJson.error.code, 'invalid_request_error');
+  assert.ok(keyElapsed < 500, 'Expected fast unsupported-key rejection, took ' + keyElapsed + 'ms');
 });
 
 test('accepts OpenAI null and no-op defaults, Responses temperature/top_p parity, and Koharu 0.61.2 flow', async (context) => {

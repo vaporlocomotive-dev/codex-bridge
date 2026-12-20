@@ -354,6 +354,9 @@ function normalizeRequestedModel(value: unknown): string | undefined {
   if (typeof value !== 'string') {
     throw new InputError('model must be a string');
   }
+  if (value.length > 256) {
+    throw new InputError('model must be at most 256 characters');
+  }
   const model = value.trim();
   if (!model) {
     throw new InputError('model must not be empty');

@@ -59,3 +59,16 @@ test('sanitizePublicErrorMessage masks OS errors, paths, and stack traces while 
     assert.equal(sanitizePublicErrorMessage(new Error(safe)), safe);
   }
 });
+
+test('sanitizePublicErrorMessage avoids catastrophic backtracking on repeated newlines', () => {
+  const repeatedCrlf = 'Invalid input:' + '\r\n'.repeat(100_000) + 'end';
+  const startedAt = performance.now();
+  const sanitized = sanitizePublicErrorMessage(new Error(repeatedCrlf));
+  const elapsedMs = performance.now() - startedAt;
+
+  assert.equal(sanitized, 'Invalid input: end');
+  assert.ok(elapsedMs < 500, 'Expected linear-time sanitization, took ' + elapsedMs + 'ms');
+
+  const withStack = new Error('Boom\r\n\tat fn (C:\\repo\\src\\main.ts:1:1)\r\n    at next');
+  assert.equal(sanitizePublicErrorMessage(withStack), 'Boom');
+});

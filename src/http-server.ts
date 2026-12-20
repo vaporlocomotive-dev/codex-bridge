@@ -725,7 +725,12 @@ function parseJsonSchemaSpec(raw: JsonObject, field: string): StructuredOutputFo
   if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
     throw new InputError(field + '.schema must be a JSON Schema object');
   }
-  assertMaxJsonDepth(schema, MAX_JSON_SCHEMA_DEPTH, field + '.schema');
+  validateJsonSchemaBounds(
+    schema as Record<string, unknown>,
+    MAX_JSON_SCHEMA_DEPTH,
+    MAX_JSON_SCHEMA_BYTES,
+    field + '.schema',
+  );
   if (Buffer.byteLength(JSON.stringify(schema), 'utf8') > MAX_JSON_SCHEMA_BYTES) {
     throw new InputError(
       field + '.schema exceeds the ' + MAX_JSON_SCHEMA_BYTES + ' byte size limit',
@@ -755,22 +760,70 @@ function parseJsonSchemaSpec(raw: JsonObject, field: string): StructuredOutputFo
   };
 }
 
-function assertMaxJsonDepth(value: unknown, maxDepth: number, field: string): void {
-  const stack: Array<{ node: unknown; depth: number }> = [{ node: value, depth: 1 }];
+function validateJsonSchemaBounds(
+  root: Record<string, unknown>,
+  maxDepth: number,
+  maxBytes: number,
+  field: string,
+): void {
+  const stack: Array<{ node: object; depth: number }> = [{ node: root, depth: 1 }];
+  let minBytes = 2;
+
   while (stack.length > 0) {
     const current = stack.pop();
-    if (!current || current.node === null || typeof current.node !== 'object') {
+    if (!current) {
       continue;
     }
-    if (current.depth > maxDepth) {
-      throw new InputError(field + ' exceeds the maximum nesting depth of ' + maxDepth);
+    if (Array.isArray(current.node)) {
+      for (const child of current.node) {
+        if (typeof child === 'string') {
+          minBytes += child.length + 2;
+        } else if (child !== null && typeof child === 'object') {
+          if (current.depth + 1 > maxDepth) {
+            throw new InputError(field + ' exceeds the maximum nesting depth of ' + maxDepth);
+          }
+          minBytes += 2;
+          stack.push({ node: child, depth: current.depth + 1 });
+        } else {
+          minBytes += 1;
+        }
+        if (minBytes > maxBytes) {
+          throw new InputError(field + ' exceeds the ' + maxBytes + ' byte size limit');
+        }
+      }
+      continue;
     }
-    const children = Array.isArray(current.node)
-      ? current.node
-      : Object.values(current.node as Record<string, unknown>);
-    for (const child of children) {
-      if (child !== null && typeof child === 'object') {
+
+    const record = current.node as Record<string, unknown>;
+    for (const key in record) {
+      if (!Object.hasOwn(record, key)) {
+        continue;
+      }
+      const child = record[key];
+      if (child === undefined) {
+        continue;
+      }
+      if (
+        (key === '$ref' || key === '$dynamicRef') &&
+        typeof child === 'string' &&
+        !child.startsWith('#')
+      ) {
+        throw new InputError(field + ' only supports local "#" ' + key + ' references');
+      }
+      minBytes += key.length + 3;
+      if (typeof child === 'string') {
+        minBytes += child.length + 2;
+      } else if (child !== null && typeof child === 'object') {
+        if (current.depth + 1 > maxDepth) {
+          throw new InputError(field + ' exceeds the maximum nesting depth of ' + maxDepth);
+        }
+        minBytes += 2;
         stack.push({ node: child, depth: current.depth + 1 });
+      } else {
+        minBytes += 1;
+      }
+      if (minBytes > maxBytes) {
+        throw new InputError(field + ' exceeds the ' + maxBytes + ' byte size limit');
       }
     }
   }
@@ -784,8 +837,12 @@ function assertOnlyFields(
   const allowed = new Set(allowedFields);
   const unsupported = Object.keys(value).find((key) => !allowed.has(key));
   if (unsupported) {
-    throw new InputError(field + '.' + unsupported + ' is not supported');
+    throw new InputError(field + '.' + formatFieldName(unsupported) + ' is not supported');
   }
+}
+
+function formatFieldName(name: string): string {
+  return name.length > 64 ? name.slice(0, 61) + '...' : name;
 }
 
 function validateStream(value: unknown): void {
@@ -825,7 +882,7 @@ function parseResponsesReasoning(body: JsonObject): RequestedReasoning {
     (key) => key !== 'effort' && key !== 'summary',
   );
   if (unsupported) {
-    throw new InputError('reasoning.' + unsupported + ' is not supported');
+    throw new InputError('reasoning.' + formatFieldName(unsupported) + ' is not supported');
   }
   if (reasoning.summary !== undefined && reasoning.summary !== null) {
     throw new InputError('reasoning.summary is not supported');

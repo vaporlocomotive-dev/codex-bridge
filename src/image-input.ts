@@ -121,7 +121,13 @@ interface InspectedImage {
   width: number;
 }
 
-type TransportFailureKind = 'aborted' | 'connect' | 'network' | 'timeout' | 'too_large';
+type TransportFailureKind =
+  | 'aborted'
+  | 'connect'
+  | 'connect_timeout'
+  | 'network'
+  | 'timeout'
+  | 'too_large';
 
 class TransportFailure extends Error {
   constructor(readonly kind: TransportFailureKind) {
@@ -436,7 +442,15 @@ export class SafeImageInputResolver implements ImageInputResolver {
       if (!address) {
         continue;
       }
+      const now = Date.now();
+      const remaining = deadline - now;
+      if (remaining <= 0) {
+        throw timeoutError(field);
+      }
       const hasNext = index < addresses.length - 1;
+      const attemptTimeout = hasNext
+        ? Math.min(remaining, Math.max(2_000, Math.floor(remaining / 2)))
+        : remaining;
       try {
         return await this.runTimed(
           (operationSignal, timeoutMs) =>
@@ -448,14 +462,24 @@ export class SafeImageInputResolver implements ImageInputResolver {
               timeoutMs,
               url: new URL(currentUrl.href),
             }),
-          deadline,
+          now + attemptTimeout,
           field,
           signal,
           hasNext,
         );
       } catch (error) {
-        if (hasNext && error instanceof TransportFailure && error.kind === 'connect') {
+        if (
+          hasNext &&
+          error instanceof TransportFailure &&
+          (error.kind === 'connect' || error.kind === 'connect_timeout')
+        ) {
+          if (error.kind === 'connect_timeout' && Date.now() >= deadline) {
+            throw timeoutError(field);
+          }
           continue;
+        }
+        if (error instanceof TransportFailure && error.kind === 'connect_timeout') {
+          throw timeoutError(field);
         }
         throw error;
       }
@@ -538,6 +562,15 @@ export class SafeImageInputResolver implements ImageInputResolver {
       controller.abort();
     };
     externalSignal?.addEventListener('abort', abort, { once: true });
+
+    let operationPromise: Promise<T>;
+    try {
+      operationPromise = Promise.resolve(operation(controller.signal, remaining));
+    } catch (error) {
+      operationPromise = Promise.reject(error);
+    }
+    void operationPromise.catch(() => undefined);
+
     const timer = setTimeout(() => {
       timedOut = true;
       rejectCancellation(timeoutError(field));
@@ -546,20 +579,30 @@ export class SafeImageInputResolver implements ImageInputResolver {
     timer.unref?.();
 
     try {
-      const operationPromise = Promise.resolve().then(() => operation(controller.signal, remaining));
-      void operationPromise.catch(() => undefined);
       return await Promise.race([operationPromise, cancellation]);
     } catch (error) {
       if (externalSignal?.aborted) {
         throw abortedError(field);
       }
-      if (timedOut || (error instanceof TransportFailure && error.kind === 'timeout')) {
+      if (timedOut) {
+        if (allowConnectFailover) {
+          throw new TransportFailure('connect_timeout');
+        }
         throw timeoutError(field);
       }
       if (error instanceof ImageInputError) {
         throw error;
       }
       if (error instanceof TransportFailure) {
+        if (error.kind === 'timeout') {
+          throw timeoutError(field);
+        }
+        if (error.kind === 'connect_timeout') {
+          if (allowConnectFailover) {
+            throw error;
+          }
+          throw timeoutError(field);
+        }
         if (error.kind === 'too_large') {
           throw tooLargeError(field);
         }
@@ -806,7 +849,7 @@ async function defaultRequest(options: ImageTransportRequest): Promise<ImageTran
     options.signal.addEventListener('abort', abort, { once: true });
     request.setTimeout(options.timeoutMs, () => {
       request.destroy();
-      finish(new TransportFailure('timeout'));
+      finish(new TransportFailure(receivedResponse ? 'timeout' : 'connect_timeout'));
     });
     request.once('error', () => finish(new TransportFailure(receivedResponse ? 'network' : 'connect')));
     if (options.signal.aborted) {
@@ -853,14 +896,14 @@ async function inspectImage(
       inspected = inspectJpeg(bytes, field, statusCode);
     } else if (
       bytes.length >= 6 &&
-      (bytes.subarray(0, 6).toString('ascii') === 'GIF87a' ||
-        bytes.subarray(0, 6).toString('ascii') === 'GIF89a')
+      (bytes.subarray(0, 6).toString('latin1') === 'GIF87a' ||
+        bytes.subarray(0, 6).toString('latin1') === 'GIF89a')
     ) {
       inspected = inspectGif(bytes, field, statusCode);
     } else if (
       bytes.length >= 12 &&
-      bytes.subarray(0, 4).toString('ascii') === 'RIFF' &&
-      bytes.subarray(8, 12).toString('ascii') === 'WEBP'
+      bytes.subarray(0, 4).toString('latin1') === 'RIFF' &&
+      bytes.subarray(8, 12).toString('latin1') === 'WEBP'
     ) {
       inspected = inspectWebp(bytes, field, statusCode);
     } else {
@@ -923,7 +966,7 @@ async function inspectPng(
     if (dataEnd + 4 > bytes.length) {
       throw invalidImageError(field, statusCode);
     }
-    const type = bytes.subarray(typeStart, dataStart).toString('ascii');
+    const type = bytes.subarray(typeStart, dataStart).toString('latin1');
     validatePngChunkType(type, field, statusCode);
     const expectedCrc = bytes.readUInt32BE(dataEnd);
     if (crc32(bytes, typeStart, dataEnd) !== expectedCrc) {
@@ -1558,7 +1601,7 @@ function inspectGif(bytes: Buffer, field: string, statusCode: 400 | 502): Inspec
       if (blockLength !== 11 || offset + blockLength > bytes.length) {
         throw invalidImageError(field, statusCode);
       }
-      const identifier = bytes.subarray(offset, offset + blockLength).toString('ascii');
+      const identifier = bytes.subarray(offset, offset + blockLength).toString('latin1');
       if (identifier === 'NETSCAPE2.0' || identifier === 'ANIMEXTS1.0') {
         throw animatedImageError(field, statusCode);
       }
@@ -1585,7 +1628,7 @@ function inspectWebp(bytes: Buffer, field: string, statusCode: 400 | 502): Inspe
   let imageChunks = 0;
 
   while (offset + 8 <= bytes.length) {
-    const type = bytes.subarray(offset, offset + 4).toString('ascii');
+    const type = bytes.subarray(offset, offset + 4).toString('latin1');
     const length = bytes.readUInt32LE(offset + 4);
     const dataStart = offset + 8;
     const dataEnd = dataStart + length;

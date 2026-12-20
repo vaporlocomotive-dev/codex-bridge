@@ -39,6 +39,8 @@ class MicroBatcher<T> {
     private readonly windowMs: number,
     private readonly batchKey: (item: T) => string,
     private readonly processBatch: (items: T[]) => Promise<string[]>,
+    private readonly maxBatchChars = Number.POSITIVE_INFINITY,
+    private readonly estimateItemChars: (item: T) => number = () => 0,
   ) {}
 
   enqueueMany(items: T[]): Promise<string>[] {
@@ -62,15 +64,32 @@ class MicroBatcher<T> {
     return queued.map(({ promise }) => promise);
   }
 
-  private schedule(): void {
+  private schedule(immediate = false): void {
     if (this.timer || this.flushing || this.pending.length === 0) {
       return;
     }
-    const delay = this.pending.length >= this.maxItems ? 0 : this.windowMs;
+    const delay =
+      immediate || this.pending.length >= this.maxItems || this.pendingReachesCharLimit()
+        ? 0
+        : this.windowMs;
     this.timer = setTimeout(() => {
       this.timer = null;
       void this.flush();
     }, delay);
+  }
+
+  private pendingReachesCharLimit(): boolean {
+    if (!Number.isFinite(this.maxBatchChars)) {
+      return false;
+    }
+    let totalChars = 0;
+    for (const entry of this.pending) {
+      totalChars += this.estimateItemChars(entry.item);
+      if (totalChars >= this.maxBatchChars) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private async flush(): Promise<void> {
@@ -86,12 +105,26 @@ class MicroBatcher<T> {
     const key = this.batchKey(first.item);
     const entries: Array<QueueEntry<T>> = [];
     const remaining: Array<QueueEntry<T>> = [];
+    let batchChars = 0;
+    let bucketFull = false;
     for (const entry of this.pending) {
-      if (entries.length < this.maxItems && this.batchKey(entry.item) === key) {
-        entries.push(entry);
-      } else {
+      if (bucketFull || this.batchKey(entry.item) !== key) {
         remaining.push(entry);
+        continue;
       }
+      const nextChars = this.estimateItemChars(entry.item);
+      if (entries.length === 0) {
+        entries.push(entry);
+        batchChars += nextChars;
+        continue;
+      }
+      if (entries.length >= this.maxItems || batchChars + nextChars > this.maxBatchChars) {
+        bucketFull = true;
+        remaining.push(entry);
+        continue;
+      }
+      entries.push(entry);
+      batchChars += nextChars;
     }
     this.pending = remaining;
     try {
@@ -105,7 +138,9 @@ class MicroBatcher<T> {
       entries.forEach((entry) => entry.reject(normalized));
     } finally {
       this.flushing = false;
-      this.schedule();
+      if (this.pending.length > 0) {
+        this.schedule(true);
+      }
     }
   }
 }
@@ -124,6 +159,8 @@ export class TranslationService {
       config.batchWindowMs,
       (item) => item.runtimeModel,
       (items) => this.processTranslationBatch(items),
+      Math.max(config.maxTextChars * 2, 24_000),
+      estimateTranslationItemChars,
     );
   }
 
@@ -402,6 +439,17 @@ function normalizeGlossary(value: unknown, maxTextChars: number): Record<string,
     }
   }
   return Object.fromEntries(entries.sort(([a], [b]) => a.localeCompare(b))) as Record<string, string>;
+}
+
+function estimateTranslationItemChars(item: TranslationItem): number {
+  let chars = item.text.length + item.style.length;
+  for (const entry of item.context) {
+    chars += entry.length;
+  }
+  for (const [term, translated] of Object.entries(item.glossary)) {
+    chars += term.length + translated.length;
+  }
+  return chars;
 }
 
 function firstNonEmpty(...values: Array<string | undefined>): string {

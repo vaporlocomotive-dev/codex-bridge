@@ -502,6 +502,67 @@ test('rejects oversized dimensions and animated PNG, WebP, and GIF inputs', asyn
   }
 });
 
+test('rejects high-bit-set magic bytes and chunk types without ASCII bit-7 masking', async () => {
+  const resolver = new SafeImageInputResolver();
+
+  const spoofedGif = Buffer.from(gif());
+  spoofedGif[0] = (spoofedGif[0] ?? 0) | 0x80; // 'G' (0x47) -> 0xC7
+
+  const spoofedWebpMagic = Buffer.from(webp(2, 2));
+  spoofedWebpMagic[0] = (spoofedWebpMagic[0] ?? 0) | 0x80; // 'R' (0x52) -> 0xD2
+
+  const spoofedWebpSignature = Buffer.from(webp(2, 2));
+  spoofedWebpSignature[8] = (spoofedWebpSignature[8] ?? 0) | 0x80; // 'W' (0x57) -> 0xD7
+
+  const spoofedWebpChunk = Buffer.from(webp(2, 2));
+  spoofedWebpChunk[12] = (spoofedWebpChunk[12] ?? 0) | 0x80; // 'V' (0x56) -> 0xD6
+
+  const spoofedPngChunk = Buffer.from(png(1, 1));
+  // Flip bit 7 on IHDR chunk type byte and recompute valid CRC over the modified chunk.
+  spoofedPngChunk[12] = (spoofedPngChunk[12] ?? 0) | 0x80; // 'I' (0x49) -> 0xC9
+  spoofedPngChunk.writeUInt32BE(testCrc32(spoofedPngChunk, 12, 29), 29);
+
+  for (const [label, mime, bytes] of [
+    ['spoofed GIF magic', 'image/gif', spoofedGif],
+    ['spoofed WebP RIFF magic', 'image/webp', spoofedWebpMagic],
+    ['spoofed WebP WEBP magic', 'image/webp', spoofedWebpSignature],
+    ['spoofed WebP FourCC', 'image/webp', spoofedWebpChunk],
+    ['spoofed PNG chunk type', 'image/png', spoofedPngChunk],
+  ] as const) {
+    await assert.rejects(
+      resolver.resolve(dataUrl(mime, bytes), { field: FIELD, maxBytes: 100_000 }),
+      (error: unknown) =>
+        error instanceof ImageInputError &&
+        error.code === 'invalid_image' &&
+        error.statusCode === 400,
+      label,
+    );
+  }
+
+  // A custom GIF Application Extension whose 11-byte identifier has bit 7 set on byte 0
+  // is not "NETSCAPE2.0" and must not be falsely rejected as animated.
+  const stillGif = gif();
+  const imageStart = stillGif.indexOf(0x2c);
+  assert.ok(imageStart > 0);
+  const nonAsciiAppId = Buffer.from('NETSCAPE2.0', 'latin1');
+  nonAsciiAppId[0] = (nonAsciiAppId[0] ?? 0) | 0x80;
+  const customAppExt = Buffer.concat([
+    Buffer.from([0x21, 0xff, 11]),
+    nonAsciiAppId,
+    Buffer.from([0x01, 0x00, 0x00]),
+  ]);
+  const gifWithNonAsciiAppExt = Buffer.concat([
+    stillGif.subarray(0, imageStart),
+    customAppExt,
+    stillGif.subarray(imageStart),
+  ]);
+  const resolved = await resolver.resolve(dataUrl('image/gif', gifWithNonAsciiAppExt), {
+    field: FIELD,
+    maxBytes: 100_000,
+  });
+  assert.equal(resolved.dataUrl, dataUrl('image/gif', gifWithNonAsciiAppExt));
+});
+
 test('classifies public and blocked IPv4 and IPv6 address ranges', () => {
   for (const address of [
     '0.0.0.0',
@@ -708,6 +769,182 @@ test('fails over from unreachable IPv6 to validated IPv4 while rejecting any pri
       error.statusCode === 400,
   );
   assert.equal(mixedRequests, 0);
+});
+
+test('fails over on pre-response dual-stack timeout while preserving 504 timeout for single-IP, post-response, and all-IP timeouts', async () => {
+  const body = png(2, 2);
+  const origHttpsRequest = https.request;
+
+  // 1) Mock https.request (exercises defaultRequest + requestWithFailover timeout capping).
+  let mode: 'v6-timeout-v4-ok' | 'single-timeout' | 'all-timeout' | 'v6-post-response-timeout' =
+    'v6-timeout-v4-ok';
+  const capturedTimeouts: number[] = [];
+  const attemptedFamilies: number[] = [];
+
+  (https as unknown as { request: typeof https.request }).request = ((
+    _url: unknown,
+    options: https.RequestOptions,
+    callback: (res: http.IncomingMessage) => void,
+  ) => {
+    const fakeReq = new EventEmitter() as http.ClientRequest;
+    let timeoutCallback: (() => void) | undefined;
+    fakeReq.setTimeout = ((ms: number, cb?: () => void) => {
+      capturedTimeouts.push(ms);
+      timeoutCallback = cb;
+      return fakeReq;
+    }) as unknown as http.ClientRequest['setTimeout'];
+    fakeReq.destroy = (() => fakeReq) as unknown as http.ClientRequest['destroy'];
+    fakeReq.end = (() => {
+      options.lookup?.('dualstack.example.test', { all: false }, (_err, _addr, family) => {
+        const numericFamily = Number(family);
+        attemptedFamilies.push(numericFamily);
+        queueMicrotask(() => {
+          if (
+            mode === 'single-timeout' ||
+            mode === 'all-timeout' ||
+            (mode === 'v6-timeout-v4-ok' && numericFamily === 6)
+          ) {
+            timeoutCallback?.();
+            return;
+          }
+          if (mode === 'v6-post-response-timeout' && numericFamily === 6) {
+            const fakeRes = new EventEmitter() as http.IncomingMessage;
+            fakeRes.statusCode = 200;
+            fakeRes.complete = false;
+            fakeRes.rawHeaders = [
+              'Content-Type',
+              'image/png',
+              'Content-Length',
+              String(body.length),
+            ];
+            fakeRes.destroy = (() => fakeRes) as unknown as http.IncomingMessage['destroy'];
+            callback(fakeRes);
+            // Timeout after response headers arrived must NOT fail over.
+            timeoutCallback?.();
+            return;
+          }
+          const fakeRes = new EventEmitter() as http.IncomingMessage;
+          fakeRes.statusCode = 200;
+          fakeRes.complete = true;
+          fakeRes.rawHeaders = [
+            'Content-Type',
+            'image/png',
+            'Content-Length',
+            String(body.length),
+          ];
+          fakeRes.destroy = (() => fakeRes) as unknown as http.IncomingMessage['destroy'];
+          callback(fakeRes);
+          fakeRes.emit('data', body);
+          fakeRes.emit('end');
+        });
+      });
+      return fakeReq;
+    }) as unknown as http.ClientRequest['end'];
+    return fakeReq;
+  }) as unknown as typeof https.request;
+
+  try {
+    const dualStack = new SafeImageInputResolver(
+      { timeoutMs: 10_000 },
+      { lookup: async () => [PUBLIC_IPV6_ADDRESS, PUBLIC_ADDRESS] },
+    );
+
+    mode = 'v6-timeout-v4-ok';
+    const resolved = await dualStack.resolve('https://dualstack.example.test/image.png', {
+      field: FIELD,
+      maxBytes: 100_000,
+    });
+    assert.equal(resolved.dataUrl, dataUrl('image/png', body));
+    assert.deepEqual(attemptedFamilies, [6, 4]);
+    assert.equal(capturedTimeouts.length, 2);
+    assert.ok(
+      (capturedTimeouts[0] ?? 0) >= 2_000 && (capturedTimeouts[0] ?? 0) <= 5_000,
+      'expected capped first-attempt timeout, got ' + capturedTimeouts[0],
+    );
+
+    // Post-response timeout on IPv6 must not fail over to IPv4 and must return 504 timeout.
+    attemptedFamilies.length = 0;
+    mode = 'v6-post-response-timeout';
+    await assert.rejects(
+      dualStack.resolve('https://dualstack.example.test/stalled-body.png', {
+        field: FIELD,
+        maxBytes: 100_000,
+      }),
+      (error: unknown) =>
+        error instanceof ImageInputError &&
+        error.code === 'timeout' &&
+        error.statusCode === 504,
+    );
+    assert.deepEqual(attemptedFamilies, [6]);
+
+    // All-IP pre-response timeout must return 504 timeout.
+    attemptedFamilies.length = 0;
+    mode = 'all-timeout';
+    await assert.rejects(
+      dualStack.resolve('https://dualstack.example.test/all-timeout.png', {
+        field: FIELD,
+        maxBytes: 100_000,
+      }),
+      (error: unknown) =>
+        error instanceof ImageInputError &&
+        error.code === 'timeout' &&
+        error.statusCode === 504,
+    );
+    assert.deepEqual(attemptedFamilies, [6, 4]);
+
+    // Single-IP pre-response timeout must return 504 timeout.
+    attemptedFamilies.length = 0;
+    mode = 'single-timeout';
+    const singleStack = new SafeImageInputResolver(
+      { timeoutMs: 10_000 },
+      { lookup: async () => [PUBLIC_ADDRESS] },
+    );
+    await assert.rejects(
+      singleStack.resolve('https://single.example.test/timeout.png', {
+        field: FIELD,
+        maxBytes: 100_000,
+      }),
+      (error: unknown) =>
+        error instanceof ImageInputError &&
+        error.code === 'timeout' &&
+        error.statusCode === 504,
+    );
+    assert.deepEqual(attemptedFamilies, [4]);
+  } finally {
+    (https as unknown as { request: typeof https.request }).request = origHttpsRequest;
+  }
+
+  // 2) Real timer test: silently hanging IPv6 triggers runTimed's capped timeout and fails over to IPv4.
+  const silentAttempts: Array<{ family: 4 | 6; timeoutMs: number }> = [];
+  let ipv6Aborted = false;
+  const silentBlackhole = injectedResolver(
+    {
+      lookup: async () => [PUBLIC_IPV6_ADDRESS, PUBLIC_ADDRESS],
+      request: async (request) => {
+        silentAttempts.push({ family: request.address.family, timeoutMs: request.timeoutMs });
+        if (request.address.family === 6) {
+          return new Promise<ImageTransportResponse>(() => {
+            request.signal.addEventListener('abort', () => {
+              ipv6Aborted = true;
+            }, { once: true });
+          });
+        }
+        return imageResponse(body);
+      },
+    },
+    2_600,
+  );
+  const failoverResult = await silentBlackhole.resolve('https://blackhole.example.test/image.png', {
+    field: FIELD,
+    maxBytes: 100_000,
+  });
+  assert.equal(failoverResult.dataUrl, dataUrl('image/png', body));
+  assert.equal(ipv6Aborted, true);
+  assert.deepEqual(
+    silentAttempts.map((entry) => entry.family),
+    [6, 4],
+  );
+  assert.ok((silentAttempts[0]?.timeoutMs ?? 0) <= 2_000);
 });
 
 test('fails closed on duplicate Content-Type, Content-Encoding, Content-Length, and Location headers', async () => {

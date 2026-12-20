@@ -5,15 +5,15 @@ $configFile = Join-Path $root "config.ps1"
 if (Test-Path -LiteralPath $configFile -PathType Leaf) {
     . $configFile
 }
-if (-not $env:CODEX_BRIDGE_HOME -and -not $env:CODEX_TRANSLATOR_HOME) {
+if ([string]::IsNullOrWhiteSpace($env:CODEX_BRIDGE_HOME) -and [string]::IsNullOrWhiteSpace($env:CODEX_TRANSLATOR_HOME)) {
     $env:CODEX_BRIDGE_HOME = $root
 }
 
 function Get-EnvValue([string]$CurrentName, [string]$LegacyName, [string]$Fallback) {
     $current = [Environment]::GetEnvironmentVariable($CurrentName)
-    if ($null -ne $current) { return $current }
+    if (-not [string]::IsNullOrWhiteSpace($current)) { return $current }
     $legacy = [Environment]::GetEnvironmentVariable($LegacyName)
-    if ($null -ne $legacy) { return $legacy }
+    if (-not [string]::IsNullOrWhiteSpace($legacy)) { return $legacy }
     return $Fallback
 }
 
@@ -60,5 +60,6 @@ $port = [string]$portNumber
 Write-Host "OpenAI 호환 Base URL: http://$($uriHost):$port/v1"
 Write-Host ""
 
+Set-Location -LiteralPath $root
 & $node $application
 exit $LASTEXITCODE

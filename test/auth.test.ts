@@ -65,6 +65,22 @@ test('loadLocalAuth manages token creation, validation, concurrency, and env con
   await writeFile(shortFile, 'too-short\n', 'utf8');
   await assert.rejects(loadLocalAuth(shortFile, false), /Local token file is invalid/);
 
+  for (const [label, content] of [
+    ['embedded-newline', 'a'.repeat(20) + '\n' + 'b'.repeat(20) + '\n'],
+    ['embedded-cr', 'a'.repeat(20) + '\r' + 'b'.repeat(20) + '\n'],
+    ['embedded-nul', 'a'.repeat(20) + '\u0000' + 'b'.repeat(20) + '\n'],
+    ['embedded-esc', 'a'.repeat(20) + '\u001B' + 'b'.repeat(20) + '\n'],
+    ['embedded-del', 'a'.repeat(20) + '\u007F' + 'b'.repeat(20) + '\n'],
+  ] as const) {
+    const badControlFile = path.join(directory, label + '.txt');
+    await writeFile(badControlFile, content, 'utf8');
+    await assert.rejects(
+      loadLocalAuth(badControlFile, false),
+      /Local token file is invalid/,
+      label,
+    );
+  }
+
   const noAuth = await loadLocalAuth(shortFile, true);
   assert.equal(noAuth.token, null);
   assert.equal(noAuth.created, false);

@@ -301,10 +301,12 @@ export class CodexAppServerClient implements StructuredRunner {
     this.modelCatalogPromise = loading;
     try {
       const models = await loading;
-      this.modelCatalog = {
-        models,
-        expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
-      };
+      if (this.modelCatalogPromise === loading && !this.stopping && this.child) {
+        this.modelCatalog = {
+          models,
+          expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
+        };
+      }
       return models.map(cloneModel);
     } finally {
       if (this.modelCatalogPromise === loading) {
@@ -925,6 +927,9 @@ export class CodexAppServerClient implements StructuredRunner {
       if (params.willRetry === true) {
         return;
       }
+      if (activeWaiter) {
+        activeWaiter.interrupt.interruptSent = true;
+      }
       this.rejectTurn(threadId, mapTurnError(params.error, 'Codex turn failed'));
       return;
     }
@@ -966,10 +971,18 @@ export class CodexAppServerClient implements StructuredRunner {
               typeof item.text === 'string',
           )
         : undefined;
-      const finalMessage = finalItems?.at(-1)?.text ?? waiter.messages.at(-1);
+      const finalMessage =
+        finalItems && finalItems.length > 0
+          ? finalItems.map((item) => item.text).join('')
+          : waiter.messages.length > 0
+            ? waiter.messages.join('')
+            : undefined;
       if (finalMessage === undefined) {
         waiter.interrupt.interruptSent = true;
-        this.rejectTurn(threadId, new Error('Codex returned no final translation'));
+        this.rejectTurn(
+          threadId,
+          new CodexProtocolError('Codex returned no final response', 'generation'),
+        );
         return;
       }
       const moderated =

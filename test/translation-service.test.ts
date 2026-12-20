@@ -492,6 +492,64 @@ test('cancels only the caller wait while shared translation work completes and c
   }
 });
 
+test('splits concurrent large translation items across batches when aggregate chars exceed maxBatchChars while admitting a single max-sized item', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-batch-chars-test-'));
+  try {
+    const config = { ...testConfig(directory), maxTextChars: 10_000, maxBatchItems: 8, batchWindowMs: 10 };
+    const cache = new TranslationCache(config.cacheFile, 100);
+    await cache.initialize();
+    const runner = new FakeRunner();
+    const service = new TranslationService(config, runner, cache);
+
+    // Default maxBatchChars = Math.max(10_000 * 2, 24_000) = 24_000.
+    // Three 9,000-char items sum to > 27,000 chars: first two fit in batch 1, third splits into batch 2.
+    const largeA = 'A'.repeat(9_000);
+    const largeB = 'B'.repeat(9_000);
+    const largeC = 'C'.repeat(9_000);
+    const [resA, resB, resC] = await Promise.all([
+      service.translate({ text: largeA, source: 'en', target: 'ko' }),
+      service.translate({ text: largeB, source: 'en', target: 'ko' }),
+      service.translate({ text: largeC, source: 'en', target: 'ko' }),
+    ]);
+
+    assert.equal(resA.translations[0], '번역:' + largeA);
+    assert.equal(resB.translations[0], '번역:' + largeB);
+    assert.equal(resC.translations[0], '번역:' + largeC);
+    assert.equal(runner.calls.length, 2);
+
+    const firstPayload = JSON.parse(
+      runner.calls[0]?.prompt.split('INPUT_JSON:\n')[1] ?? '[]',
+    ) as Array<{ source_text: string }>;
+    const secondPayload = JSON.parse(
+      runner.calls[1]?.prompt.split('INPUT_JSON:\n')[1] ?? '[]',
+    ) as Array<{ source_text: string }>;
+    assert.equal(firstPayload.length, 2);
+    assert.equal(secondPayload.length, 1);
+
+    // A single max-sized item whose combined text + context + glossary exceeds 24,000 chars
+    // must still be admitted and processed in its own batch alongside another concurrent item.
+    const maxSizedText = 'M'.repeat(10_000);
+    const maxContext = ['X'.repeat(10_000)];
+    const maxGlossary = { term: 'G'.repeat(9_996) };
+    const smallNext = 'small-follow-up';
+    const [maxRes, smallRes] = await Promise.all([
+      service.translate({
+        text: maxSizedText,
+        context: maxContext,
+        glossary: maxGlossary,
+        source: 'en',
+        target: 'ko',
+      }),
+      service.translate({ text: smallNext, source: 'en', target: 'ko' }),
+    ]);
+    assert.equal(maxRes.translations[0], '번역:' + maxSizedText);
+    assert.equal(smallRes.translations[0], '번역:' + smallNext);
+    assert.equal(runner.calls.length, 4);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 function deferred<T>(): {
   promise: Promise<T>;
   resolve: (value?: T | PromiseLike<T>) => void;

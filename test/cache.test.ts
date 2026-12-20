@@ -135,3 +135,69 @@ test('recovers from a truncated trailing line with a leading newline and restric
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('backs off compaction after failure and recovers with a leading newline after failed append', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-cache-backoff-'));
+  try {
+    // 1) Compaction failure backs off nextCompactAt (no retry storm on consecutive writes).
+    const cacheFile = path.join(directory, 'backoff.jsonl');
+    const cache = new TranslationCache(cacheFile, 1);
+    await cache.initialize();
+    await cache.set('k', 'v1');
+
+    // Block compaction on diskEntries === 2 (maxEntries * 2).
+    mkdirSync(cacheFile + '.tmp');
+    await cache.set('k', 'v2');
+    // Unblock compaction immediately; backoff should defer retry by max(100, floor(1/4)) = 100 writes.
+    rmSync(cacheFile + '.tmp', { recursive: true, force: true });
+
+    for (let index = 3; index <= 6; index += 1) {
+      await cache.set('k', 'v' + index);
+    }
+    const linesDuringBackoff = (await readFile(cacheFile, 'utf8')).trim().split(/\r?\n/);
+    assert.equal(linesDuringBackoff.length, 6);
+
+    // Reach diskEntries === 102 (2 + 100) so compaction runs again and shrinks file back to 1 line.
+    for (let index = 7; index <= 102; index += 1) {
+      await cache.set('k', 'v' + index);
+    }
+    const linesAfterBackoff = (await readFile(cacheFile, 'utf8')).trim().split(/\r?\n/);
+    assert.equal(linesAfterBackoff.length, 1);
+    assert.equal(
+      (JSON.parse(linesAfterBackoff[0] ?? '{}') as { value: string }).value,
+      'v102',
+    );
+
+    // 2) Failed append sets needsLeadingNewline so the next write starts on a fresh line.
+    const partialDir = path.join(directory, 'partial');
+    const partialFile = path.join(partialDir, 'translations.jsonl');
+    const partialCache = new TranslationCache(partialFile, 100);
+    await partialCache.initialize();
+    await partialCache.set('first', 'one');
+
+    await rm(partialDir, { recursive: true, force: true });
+    await writeFile(partialDir, 'blocks appends', 'utf8');
+    await assert.rejects(partialCache.set('broken', 'never'));
+    assert.equal(partialCache.get('broken'), undefined);
+
+    // Simulate a truncated partial line left behind when the directory is restored.
+    await rm(partialDir, { force: true });
+    mkdirSync(partialDir, { recursive: true });
+    await writeFile(
+      partialFile,
+      JSON.stringify({ key: 'first', value: 'one', createdAt: '2026-01-01T00:00:00Z' }) +
+        '\n{"key":"partial","val',
+      'utf8',
+    );
+
+    await partialCache.set('recovered', 'two');
+    assert.equal(partialCache.get('recovered'), 'two');
+
+    const reloaded = new TranslationCache(partialFile, 100);
+    await reloaded.initialize();
+    assert.equal(reloaded.get('first'), 'one');
+    assert.equal(reloaded.get('recovered'), 'two');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

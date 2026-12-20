@@ -10,6 +10,7 @@ interface CacheRecord {
 export class TranslationCache {
   private values = new Map<string, string>();
   private diskEntries = 0;
+  private nextCompactAt: number;
   private needsLeadingNewline = false;
   private writeChain: Promise<void> = Promise.resolve();
 
@@ -17,9 +18,12 @@ export class TranslationCache {
     private readonly filePath: string,
     private readonly maxEntries: number,
     private readonly persistent = true,
-  ) {}
+  ) {
+    this.nextCompactAt = this.maxEntries * 2;
+  }
 
   async initialize(): Promise<void> {
+    this.nextCompactAt = this.maxEntries * 2;
     if (!this.persistent) {
       return;
     }
@@ -73,21 +77,29 @@ export class TranslationCache {
     const record: CacheRecord = { key, value, createdAt: new Date().toISOString() };
     const operation = this.writeChain.catch(() => undefined).then(async () => {
       const prefix = this.needsLeadingNewline ? '\n' : '';
-      await appendFile(this.filePath, prefix + JSON.stringify(record) + '\n', {
-        encoding: 'utf8',
-        mode: 0o600,
-      });
+      try {
+        await appendFile(this.filePath, prefix + JSON.stringify(record) + '\n', {
+          encoding: 'utf8',
+          mode: 0o600,
+        });
+      } catch (error) {
+        this.needsLeadingNewline = true;
+        throw error;
+      }
       this.needsLeadingNewline = false;
       this.values.delete(key);
       this.values.set(key, value);
       this.trim();
 
       this.diskEntries += 1;
-      if (this.diskEntries >= this.maxEntries * 2) {
+      if (this.diskEntries >= this.nextCompactAt) {
         const compacted = await this.compact(this.values);
         if (compacted) {
           this.needsLeadingNewline = false;
           this.diskEntries = this.values.size;
+          this.nextCompactAt = Math.max(this.maxEntries * 2, this.diskEntries + this.maxEntries);
+        } else {
+          this.nextCompactAt = this.diskEntries + Math.max(100, Math.floor(this.maxEntries / 4));
         }
       }
     });

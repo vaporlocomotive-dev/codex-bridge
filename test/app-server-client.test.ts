@@ -1600,6 +1600,199 @@ test('assertReasoningEffortSupported validates any advertised effort string stri
   assert.throws(() => assertReasoningEffortSupported(model, '   '), ModelUnavailableError);
 });
 
+test('joins multiple final_answer items in one turn from turn.items and item/completed fallback', async () => {
+  const client = new CodexAppServerClient(clientConfig(), () => undefined);
+  const harness = client as unknown as {
+    handleNotification(method: string, params: Record<string, unknown>): void;
+    waitForTurn(
+      threadId: string,
+      options: { onDelta?: (delta: string) => void },
+    ): Promise<{ content: string; usage: unknown; moderated?: boolean }>;
+  };
+
+  // 1) Multiple final_answer items in turn.items joined in order matching deltas
+  {
+    const deltas: string[] = [];
+    const pending = harness.waitForTurn('thread-multi-final-1', {
+      onDelta: (delta) => deltas.push(delta),
+    });
+
+    harness.handleNotification('item/started', {
+      threadId: 'thread-multi-final-1',
+      item: { type: 'agentMessage', id: 'final-1', phase: 'final_answer' },
+    });
+    harness.handleNotification('item/agentMessage/delta', {
+      threadId: 'thread-multi-final-1',
+      itemId: 'final-1',
+      delta: 'Part 1 ',
+    });
+    harness.handleNotification('item/completed', {
+      threadId: 'thread-multi-final-1',
+      item: { type: 'agentMessage', id: 'final-1', phase: 'final_answer', text: 'Part 1 ' },
+    });
+    harness.handleNotification('item/started', {
+      threadId: 'thread-multi-final-1',
+      item: { type: 'agentMessage', id: 'commentary-1', phase: 'commentary' },
+    });
+    harness.handleNotification('item/agentMessage/delta', {
+      threadId: 'thread-multi-final-1',
+      itemId: 'commentary-1',
+      delta: 'ignored',
+    });
+    harness.handleNotification('item/started', {
+      threadId: 'thread-multi-final-1',
+      item: { type: 'agentMessage', id: 'final-2', phase: 'final_answer' },
+    });
+    harness.handleNotification('item/agentMessage/delta', {
+      threadId: 'thread-multi-final-1',
+      itemId: 'final-2',
+      delta: 'Part 2',
+    });
+    harness.handleNotification('item/completed', {
+      threadId: 'thread-multi-final-1',
+      item: { type: 'agentMessage', id: 'final-2', phase: 'final_answer', text: 'Part 2' },
+    });
+    harness.handleNotification('turn/completed', {
+      threadId: 'thread-multi-final-1',
+      turn: {
+        status: 'completed',
+        items: [
+          { type: 'agentMessage', id: 'final-1', phase: 'final_answer', text: 'Part 1 ' },
+          { type: 'agentMessage', id: 'commentary-1', phase: 'commentary', text: 'ignored' },
+          { type: 'agentMessage', id: 'final-2', phase: 'final_answer', text: 'Part 2' },
+        ],
+      },
+    });
+
+    assert.deepEqual(deltas, ['Part 1 ', 'Part 2']);
+    assert.deepEqual(await pending, { content: 'Part 1 Part 2', usage: null });
+  }
+
+  // 2) Fallback to joined waiter.messages when turn.items has no final_answer entries
+  {
+    const pending = harness.waitForTurn('thread-multi-final-2', {});
+    harness.handleNotification('item/completed', {
+      threadId: 'thread-multi-final-2',
+      item: { type: 'agentMessage', id: 'f1', phase: 'final_answer', text: 'Alpha-' },
+    });
+    harness.handleNotification('item/completed', {
+      threadId: 'thread-multi-final-2',
+      item: { type: 'agentMessage', id: 'f2', phase: 'final_answer', text: 'Beta' },
+    });
+    harness.handleNotification('turn/completed', {
+      threadId: 'thread-multi-final-2',
+      turn: { status: 'completed', items: [] },
+    });
+
+    assert.deepEqual(await pending, { content: 'Alpha-Beta', usage: null });
+  }
+});
+
+test('does not repopulate stale modelCatalog when listModels resolves after stop or exit', async () => {
+  const client = new CodexAppServerClient(clientConfig(), () => undefined);
+  let resolveModelList!: (value: unknown) => void;
+  let modelListStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    modelListStarted = resolve;
+  });
+  const stubChild = { killed: false, kill() { this.killed = true; } };
+  const harness = client as unknown as {
+    child: unknown;
+    status: { ready: boolean; authMode: string | null; planType: string | null };
+    modelCatalog: unknown;
+    modelCatalogPromise: unknown;
+    request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown>;
+  };
+  harness.child = stubChild;
+  harness.status = { ready: true, authMode: 'chatgpt', planType: 'plus' };
+  harness.request = (method) => {
+    if (method === 'model/list') {
+      modelListStarted();
+      return new Promise((resolve) => {
+        resolveModelList = resolve;
+      });
+    }
+    return Promise.resolve({});
+  };
+
+  const pending = client.listModels();
+  await started;
+  await client.stop();
+  resolveModelList({ data: [RAW_MODELS[0]] });
+
+  const models = await pending;
+  assert.deepEqual(models.map((entry) => entry.id), ['gpt-5.6-sol']);
+  assert.equal(harness.modelCatalog, null);
+  assert.equal(harness.modelCatalogPromise, null);
+});
+
+test('does not send redundant turn/interrupt on fatal error notification', async () => {
+  const selected = normalizeGpt56Models(RAW_MODELS)[0];
+  assert.ok(selected);
+  const model = selected as CodexModel;
+
+  const client = new CodexAppServerClient(clientConfig(), () => undefined);
+  client.resolveModel = async () => model;
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const harness = client as unknown as {
+    request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown>;
+    handleNotification(method: string, params: Record<string, unknown>): void;
+  };
+  harness.request = async (method, params) => {
+    calls.push({ method, params });
+    if (method === 'thread/start') {
+      return { thread: { id: 'thread-fatal-err' } };
+    }
+    if (method === 'turn/start') {
+      queueMicrotask(() => {
+        harness.handleNotification('error', {
+          threadId: 'thread-fatal-err',
+          turnId: 'turn-fatal-1',
+          willRetry: false,
+          error: { message: 'Overloaded', codexErrorInfo: 'serverOverloaded' },
+        });
+      });
+      return { turn: { id: 'turn-fatal-1' } };
+    }
+    return {};
+  };
+
+  await assert.rejects(
+    client.runText('Hello', { id: model.id, model: model.model }),
+    (error: unknown) => error instanceof CodexUpstreamError,
+  );
+  assert.equal(
+    calls.filter((call) => call.method === 'turn/interrupt').length,
+    0,
+  );
+  assert.ok(calls.some((call) => call.method === 'thread/unsubscribe'));
+});
+
+test('rejects completed turn missing final_answer with CodexProtocolError', async () => {
+  const client = new CodexAppServerClient(clientConfig(), () => undefined);
+  const harness = client as unknown as {
+    handleNotification(method: string, params: Record<string, unknown>): void;
+    waitForTurn(threadId: string, options: Record<string, unknown>): Promise<unknown>;
+  };
+
+  const pending = harness.waitForTurn('thread-missing-final', {});
+  harness.handleNotification('turn/completed', {
+    threadId: 'thread-missing-final',
+    turn: {
+      status: 'completed',
+      items: [{ type: 'agentMessage', phase: 'commentary', text: 'internal only' }],
+    },
+  });
+
+  await assert.rejects(
+    pending,
+    (error: unknown) =>
+      error instanceof CodexProtocolError &&
+      error.scope === 'generation' &&
+      error.message === 'Codex returned no final response',
+  );
+});
+
 function clientConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   return {
     host: '127.0.0.1',

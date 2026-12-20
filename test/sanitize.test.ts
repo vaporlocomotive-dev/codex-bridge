@@ -72,3 +72,62 @@ test('sanitizePublicErrorMessage avoids catastrophic backtracking on repeated ne
   const withStack = new Error('Boom\r\n\tat fn (C:\\repo\\src\\main.ts:1:1)\r\n    at next');
   assert.equal(sanitizePublicErrorMessage(withStack), 'Boom');
 });
+
+test('redacts non-URL-safe Bearer tokens without cross-line Authorization over-redaction', () => {
+  const nonUrlSafe = redactSensitiveText('Header Bearer abc!secret@123, ok');
+  assert.equal(nonUrlSafe, 'Header Bearer [REDACTED], ok');
+  assert.equal(nonUrlSafe.includes('abc!secret@123'), false);
+
+  const crossLineAuth = redactSensitiveText('Authorization:\nNextLine stays visible', [], {
+    preserveNewlines: true,
+  });
+  assert.equal(crossLineAuth, 'Authorization:\nNextLine stays visible');
+
+  const sameLineAuth = redactSensitiveText('Authorization: Bearer abc!secret@123\nNextLine', [], {
+    preserveNewlines: true,
+  });
+  assert.equal(sameLineAuth, 'Authorization: [REDACTED]\nNextLine');
+});
+
+test('redacts spaced Windows and UNC paths without swallowing prose and stays linear on 100k hostile input', () => {
+  const spacedWindows = sanitizePublicErrorMessage(
+    new Error(
+      'Failed reading C:\\Users\\John Doe\\Documents\\codex-translater\\data\\token.txt because of policy',
+    ),
+  );
+  assert.equal(spacedWindows, 'Failed reading [path] because of policy');
+  assert.doesNotMatch(spacedWindows, /John|Doe|token\.txt/);
+
+  const programFiles = sanitizePublicErrorMessage(
+    new Error(
+      'Spawned C:\\Program Files\\App\\bin\\node.exe and C:\\Program Files (x86)\\Tool\\run.exe cleanly',
+    ),
+  );
+  assert.equal(programFiles, 'Spawned [path] and [path] cleanly');
+
+  const forwardSlash = sanitizePublicErrorMessage(
+    new Error('Read C:/Users/John Doe/Documents/token.txt then check https://example.com/v1'),
+  );
+  assert.equal(forwardSlash, 'Read [path] then check https://example.com/v1');
+
+  const spacedUnc = sanitizePublicErrorMessage(
+    new Error('Cannot open \\\\server\\Shared Folder\\secret.txt from local bridge'),
+  );
+  assert.equal(spacedUnc, 'Cannot open [path] from local bridge');
+  assert.doesNotMatch(spacedUnc, /server|Shared|Folder|secret\.txt/);
+
+  const hostileInputs = [
+    'C:\\' + 'a '.repeat(50_000),
+    'C:\\' + 'a\\'.repeat(50_000) + '"',
+    '\\\\' + 'a '.repeat(50_000),
+    ('C:\\a ' + 'b '.repeat(100)).repeat(500),
+    ('\\\\a ' + 'b '.repeat(100)).repeat(500),
+  ];
+  for (const hostile of hostileInputs) {
+    const startedAt = performance.now();
+    const result = sanitizePublicErrorMessage(new Error(hostile));
+    const elapsedMs = performance.now() - startedAt;
+    assert.ok(result.length > 0);
+    assert.ok(elapsedMs < 500, 'Expected linear-time path sanitization, took ' + elapsedMs + 'ms');
+  }
+});

@@ -6,27 +6,65 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import {
+  CodexAuthenticationError,
+  CodexCancelledError,
+  CodexContextLengthError,
+  CodexPolicyError,
+  CodexProtocolError,
+  CodexRateLimitError,
+  CodexRequestTimeoutError,
+  CodexTurnTimeoutError,
+  CodexUpstreamError,
+  ModelUnavailableError,
   UnsupportedModelError,
   type StructuredRunner,
   type TextRunOptions,
 } from '../src/app-server-client.js';
 import { TranslationCache } from '../src/cache.js';
 import type { AppConfig } from '../src/config.js';
-import { GenerationService } from '../src/generation-service.js';
+import { GenerationQueueFullError, GenerationService } from '../src/generation-service.js';
 import { createHttpServer, shutdownServer } from '../src/http-server.js';
-import { TranslationService } from '../src/translation-service.js';
-import type { CodexModel, CodexModelSelection } from '../src/types.js';
+import {
+  ImageInputError,
+  SafeImageInputResolver,
+  type ImageInputResolver,
+  type ImageResolutionOptions,
+  type ResolvedImageInput,
+} from '../src/image-input.js';
+import { TranslationQueueFullError, TranslationService } from '../src/translation-service.js';
+import type {
+  CodexModel,
+  CodexModelSelection,
+  GenerationInputPart,
+} from '../src/types.js';
+
+const TINY_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+const TINY_PNG_DATA_URL = 'data:image/png;base64,' + TINY_PNG_BASE64;
+const TINY_PNG_AS_JPEG_DATA_URL = 'data:image/jpeg;base64,' + TINY_PNG_BASE64;
 
 const HTTP_MODELS: CodexModel[] = [
-  model('gpt-5.6-sol', 'gpt-5.6-sol', true, [
-    'low', 'medium', 'high', 'xhigh', 'max', 'ultra',
-  ]),
-  model('gpt-5.6-terra', 'gpt-5.6-terra', false, [
-    'low', 'medium', 'high', 'xhigh', 'max', 'ultra',
-  ]),
-  model('gpt-5.6-luna', 'gpt-5.6-runtime-luna', false, [
-    'low', 'medium', 'high', 'xhigh', 'max',
-  ]),
+  model(
+    'gpt-5.6-sol',
+    'gpt-5.6-sol',
+    true,
+    ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    ['text', 'image'],
+  ),
+  model(
+    'gpt-5.6-terra',
+    'gpt-5.6-terra',
+    false,
+    ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    ['text', 'image'],
+  ),
+  model(
+    'gpt-5.6-luna',
+    'gpt-5.6-runtime-luna',
+    false,
+    ['low', 'medium', 'high', 'xhigh', 'max'],
+    ['text'],
+  ),
   model('gpt-5.5-codex', 'gpt-5.5-codex'),
 ];
 
@@ -34,10 +72,13 @@ class HttpFakeRunner implements StructuredRunner {
   readonly abortedPrompts: string[] = [];
   readonly structuredCalls: Array<{ model: string; prompt: string }> = [];
   rejectWaitStop: ((error: Error) => void) | null = null;
+  customRunTextError: Error | null = null;
   readonly textCalls: Array<{
     developerInstructions?: string;
     historyItems: Array<Record<string, unknown>>;
+    inputItems?: GenerationInputPart[];
     model: string;
+    outputSchema?: Record<string, unknown>;
     prompt: string;
     reasoningEffort?: string;
     systemInstructions?: string;
@@ -86,16 +127,55 @@ class HttpFakeRunner implements StructuredRunner {
       outputTokens: number;
       reasoningOutputTokens: number;
     };
+    moderated?: boolean;
   }> {
     this.textCalls.push({
       developerInstructions: options.developerInstructions,
       historyItems: structuredClone(options.historyItems ?? []),
+      inputItems: options.inputItems ? structuredClone(options.inputItems) : undefined,
       model: selection.model,
+      outputSchema: options.outputSchema ? structuredClone(options.outputSchema) : undefined,
       prompt,
       reasoningEffort: options.reasoningEffort,
       systemInstructions: options.systemInstructions,
     });
+    if (prompt === 'CUSTOM_PRE_READY_ERROR' && this.customRunTextError) {
+      throw this.customRunTextError;
+    }
     await options.onReady?.();
+    if (prompt === 'CUSTOM_STREAM_ERROR' && this.customRunTextError) {
+      options.onDelta?.('partial');
+      throw this.customRunTextError;
+    }
+    if (prompt === 'MODERATED') {
+      options.onDelta?.('Filtered');
+      return {
+        content: 'Filtered',
+        usage: {
+          totalTokens: 15,
+          inputTokens: 10,
+          cachedInputTokens: 2,
+          outputTokens: 5,
+          reasoningOutputTokens: 1,
+        },
+        moderated: true,
+      };
+    }
+    if (prompt === 'JSON_SCHEMA_REPLY') {
+      const json = '{"answer":"ok"}';
+      options.onDelta?.(json.slice(0, 10));
+      options.onDelta?.(json.slice(10));
+      return {
+        content: json,
+        usage: {
+          totalTokens: 15,
+          inputTokens: 10,
+          cachedInputTokens: 2,
+          outputTokens: 5,
+          reasoningOutputTokens: 1,
+        },
+      };
+    }
     if (prompt === 'FAIL') {
       options.onDelta?.('partial');
       throw new Error('synthetic generation failure');
@@ -187,7 +267,9 @@ test('serves general OpenAI-compatible APIs and keeps translate optional', async
   assert.equal((await health.json() as { auth_mode: string }).auth_mode, 'chatgpt');
 
   const root = await fetch(base + '/');
-  assert.equal((await root.json() as { name: string }).name, 'Codex Bridge');
+  const rootJson = (await root.json()) as { name: string; compatibility: string };
+  assert.equal(rootJson.name, 'Codex Bridge');
+  assert.equal(rootJson.compatibility, 'OpenAI-compatible text-output and vision-input subset');
 
   for (const pathName of ['/v1/models', '/v1/chat/completions', '/v1/responses']) {
     const unauthorized = await fetch(base + pathName, {
@@ -330,11 +412,14 @@ test('streams real Chat deltas and typed Responses events in order', async (cont
   assert.equal(chatFrames.at(-1), '[DONE]');
   const chatChunks = chatFrames.slice(0, -1).map((frame) => JSON.parse(frame));
   assert.equal(chatChunks[0].choices[0].delta.role, 'assistant');
+  assert.equal(chatChunks[0].usage, null);
+  assert.ok(chatChunks.slice(1, -1).every((chunk) => chunk.usage === null));
   assert.equal(
     chatChunks.slice(1, -2).map((chunk) => chunk.choices[0].delta.content ?? '').join(''),
     'G:Hello',
   );
   assert.equal(chatChunks.at(-2).choices[0].finish_reason, 'stop');
+  assert.equal(chatChunks.at(-2).usage, null);
   assert.deepEqual(chatChunks.at(-1).choices, []);
   assert.equal(chatChunks.at(-1).usage.total_tokens, 15);
   assert.equal(runner.textCalls.at(-1)?.model, 'gpt-5.6-runtime-luna');
@@ -578,6 +663,39 @@ test('rejects unsupported multimodal, tool, stateful, and invalid model requests
         ],
       },
     },
+    {
+      path: '/v1/chat/completions',
+      body: {
+        model: 'gpt-5.6-luna',
+        messages: [
+          { role: 'user', content: [{ type: 'image_url', image_url: { url: TINY_PNG_DATA_URL } }] },
+        ],
+      },
+    },
+    {
+      path: '/v1/chat/completions',
+      body: {
+        messages: [
+          {
+            role: 'assistant',
+            content: [{ type: 'image_url', image_url: { url: TINY_PNG_DATA_URL } }],
+          },
+          { role: 'user', content: 'Hi' },
+        ],
+      },
+    },
+    {
+      path: '/v1/chat/completions',
+      body: {
+        messages: [{ role: 'user', content: [{ type: 'input_audio', data: 'abc' }] }],
+      },
+    },
+    {
+      path: '/v1/chat/completions',
+      body: {
+        messages: [{ role: 'user', content: [{ type: 'file', file: { file_id: 'f1' } }] }],
+      },
+    },
     { path: '/v1/chat/completions', body: { model: 'gpt-5.5-codex', messages: [] } },
     { path: '/v1/responses', body: { input: 'Hi', store: true } },
     { path: '/v1/responses', body: { input: 'Hi', max_output_tokens: -1 } },
@@ -588,7 +706,19 @@ test('rejects unsupported multimodal, tool, stateful, and invalid model requests
         input: [
           {
             role: 'user',
-            content: [{ type: 'input_image', image_url: 'https://example.com/a.png' }],
+            content: [{ type: 'input_image', file_id: 'file-123' }],
+          },
+        ],
+      },
+    },
+    {
+      path: '/v1/responses',
+      body: {
+        model: 'gpt-5.6-luna',
+        input: [
+          {
+            role: 'user',
+            content: [{ type: 'input_image', image_url: TINY_PNG_DATA_URL }],
           },
         ],
       },
@@ -1108,11 +1238,758 @@ test('skips starting generation when the client disconnects during model prepara
   }
 });
 
+test('supports Chat and Responses vision sync and SSE, detail fallback headers, PNG-as-JPEG canonicalization, and pre-SSE text-only rejection', async (context) => {
+  const realResolver = new SafeImageInputResolver();
+  const remoteCalls: string[] = [];
+  const fakeResolver: ImageInputResolver = {
+    async resolve(reference: string, options: ImageResolutionOptions): Promise<ResolvedImageInput> {
+      if (reference.startsWith('data:')) {
+        return realResolver.resolve(reference, options);
+      }
+      remoteCalls.push(reference);
+      return { dataUrl: TINY_PNG_DATA_URL, byteLength: 512 };
+    },
+  };
+  const { base, runner } = await startFixture(context, { imageResolver: fakeResolver });
+
+  const chatSync = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      model: 'gpt-5.6-sol',
+      messages: [
+        {
+          role: 'user',
+          name: 'pocket_user',
+          content: [
+            { type: 'text', text: 'History image' },
+            { type: 'image_url', image_url: { url: TINY_PNG_AS_JPEG_DATA_URL, detail: 'low' } },
+          ],
+        },
+        {
+          role: 'assistant',
+          content: 'Seen.',
+          refusal: null,
+          annotations: [],
+        },
+        {
+          role: 'user',
+          name: 'pocket_user',
+          content: [
+            { type: 'text', text: 'Translate this panel' },
+            { type: 'image_url', image_url: { url: 'https://cdn.example/panel.png', detail: 'auto' } },
+          ],
+        },
+        { role: 'system', content: 'Keep it natural.' },
+      ],
+    }),
+  });
+  assert.equal(chatSync.status, 200);
+  assert.equal(chatSync.headers.get('x-codex-bridge-image-detail-fallback'), 'low->high');
+  assert.deepEqual(remoteCalls, ['https://cdn.example/panel.png']);
+  const lastCall = runner.textCalls.at(-1);
+  assert.deepEqual(lastCall?.historyItems, [
+    {
+      type: 'message',
+      role: 'user',
+      content: [
+        { type: 'input_text', text: '[speaker: pocket_user]\nHistory image' },
+        { type: 'input_image', image_url: TINY_PNG_DATA_URL, detail: 'high' },
+      ],
+    },
+    {
+      type: 'message',
+      role: 'assistant',
+      content: [{ type: 'output_text', text: 'Seen.' }],
+    },
+  ]);
+  assert.deepEqual(lastCall?.inputItems, [
+    { type: 'text', text: '[speaker: pocket_user]\nTranslate this panel' },
+    { type: 'image', url: TINY_PNG_DATA_URL, detail: 'original' },
+  ]);
+  assert.equal(lastCall?.systemInstructions, 'Keep it natural.');
+
+  const chatSse = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      stream: true,
+      stream_options: { include_usage: true },
+      model: 'gpt-5.6-sol',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Stream vision' },
+            { type: 'image_url', image_url: { url: TINY_PNG_DATA_URL, detail: 'low' } },
+          ],
+        },
+      ],
+    }),
+  });
+  assert.equal(chatSse.status, 200);
+  assert.match(chatSse.headers.get('content-type') ?? '', /text\/event-stream/);
+  assert.equal(chatSse.headers.get('x-codex-bridge-image-detail-fallback'), 'low->high');
+  const chatFrames = parseDataFrames(await chatSse.text());
+  assert.equal(chatFrames.at(-1), '[DONE]');
+  const chatChunks = chatFrames.slice(0, -1).map((frame) => JSON.parse(frame));
+  assert.equal(chatChunks[0].choices[0].delta.role, 'assistant');
+  assert.equal(chatChunks[0].usage, null);
+  assert.equal(chatChunks.at(-2).choices[0].finish_reason, 'stop');
+  assert.equal(chatChunks.at(-2).usage, null);
+  assert.deepEqual(chatChunks.at(-1).choices, []);
+  assert.equal(chatChunks.at(-1).usage.total_tokens, 15);
+
+  const responsesSse = await authorizedFetch(base + '/v1/responses', {
+    method: 'POST',
+    body: JSON.stringify({
+      stream: true,
+      model: 'gpt-5.6-sol',
+      input: [
+        {
+          type: 'message',
+          id: 'msg_1',
+          status: 'completed',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: 'Earlier', annotations: [], logprobs: [] }],
+        },
+        {
+          type: 'message',
+          role: 'user',
+          content: [
+            { type: 'input_image', image_url: TINY_PNG_DATA_URL },
+            { type: 'input_text', text: 'Describe' },
+          ],
+        },
+      ],
+    }),
+  });
+  assert.equal(responsesSse.status, 200);
+  assert.equal(responsesSse.headers.get('x-codex-bridge-image-detail-fallback'), null);
+  const events = parseTypedEvents(await responsesSse.text());
+  assert.deepEqual(events.map((entry) => entry.type), [
+    'response.created',
+    'response.in_progress',
+    'response.output_item.added',
+    'response.content_part.added',
+    'response.output_text.delta',
+    'response.output_text.delta',
+    'response.output_text.done',
+    'response.content_part.done',
+    'response.output_item.done',
+    'response.completed',
+  ]);
+  assert.deepEqual(runner.textCalls.at(-1)?.inputItems, [
+    { type: 'image', url: TINY_PNG_DATA_URL, detail: 'original' },
+    { type: 'text', text: 'Describe' },
+  ]);
+
+  const callsBeforeReject = runner.textCalls.length;
+  const textOnlySse = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      stream: true,
+      model: 'gpt-5.6-luna',
+      messages: [
+        {
+          role: 'user',
+          content: [{ type: 'image_url', image_url: { url: TINY_PNG_DATA_URL } }],
+        },
+      ],
+    }),
+  });
+  assert.equal(textOnlySse.status, 400);
+  assert.match(textOnlySse.headers.get('content-type') ?? '', /application\/json/);
+  assert.equal(runner.textCalls.length, callsBeforeReject);
+});
+
+test('supports Structured Outputs json_schema on Chat and Responses and rejects invalid formats', async (context) => {
+  const { base, runner } = await startFixture(context);
+  const schema = {
+    type: 'object',
+    properties: { answer: { type: 'string' } },
+    required: ['answer'],
+    additionalProperties: false,
+  };
+
+  const chatJson = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      model: 'gpt-5.6-sol',
+      response_format: {
+        type: 'json_schema',
+        json_schema: {
+          name: 'qa_response',
+          description: 'Structured QA reply',
+          schema,
+          strict: true,
+        },
+      },
+      messages: [{ role: 'user', content: 'JSON_SCHEMA_REPLY' }],
+    }),
+  });
+  assert.equal(chatJson.status, 200);
+  const chatBody = (await chatJson.json()) as { choices: Array<{ message: { content: string } }> };
+  assert.equal(chatBody.choices[0]?.message.content, '{"answer":"ok"}');
+  assert.deepEqual(runner.textCalls.at(-1)?.outputSchema, schema);
+
+  const chatSse = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      stream: true,
+      model: 'gpt-5.6-sol',
+      response_format: {
+        type: 'json_schema',
+        json_schema: { name: 'qa_response', schema },
+      },
+      messages: [{ role: 'user', content: 'JSON_SCHEMA_REPLY' }],
+    }),
+  });
+  assert.equal(chatSse.status, 200);
+  const chatSseFrames = parseDataFrames(await chatSse.text());
+  assert.equal(chatSseFrames.at(-1), '[DONE]');
+  const chatSseChunks = chatSseFrames.slice(0, -1).map((frame) => JSON.parse(frame));
+  assert.equal(
+    chatSseChunks.slice(1, -1).map((chunk) => chunk.choices[0].delta.content ?? '').join(''),
+    '{"answer":"ok"}',
+  );
+
+  const responseSync = await authorizedFetch(base + '/v1/responses', {
+    method: 'POST',
+    body: JSON.stringify({
+      model: 'gpt-5.6-sol',
+      input: 'JSON_SCHEMA_REPLY',
+      text: {
+        format: {
+          type: 'json_schema',
+          name: 'qa_response',
+          description: 'Structured QA reply',
+          schema,
+          strict: null,
+        },
+      },
+    }),
+  });
+  assert.equal(responseSync.status, 200);
+  const responseBody = (await responseSync.json()) as {
+    output_text: string;
+    text: { format: Record<string, unknown> };
+  };
+  assert.equal(responseBody.output_text, '{"answer":"ok"}');
+  assert.deepEqual(responseBody.text.format, {
+    type: 'json_schema',
+    name: 'qa_response',
+    schema,
+    strict: true,
+    description: 'Structured QA reply',
+  });
+  assert.deepEqual(runner.textCalls.at(-1)?.outputSchema, schema);
+
+  const responseSse = await authorizedFetch(base + '/v1/responses', {
+    method: 'POST',
+    body: JSON.stringify({
+      stream: true,
+      model: 'gpt-5.6-sol',
+      input: 'JSON_SCHEMA_REPLY',
+      text: {
+        format: {
+          type: 'json_schema',
+          name: 'qa_response',
+          schema,
+        },
+      },
+    }),
+  });
+  assert.equal(responseSse.status, 200);
+  const responseEvents = parseTypedEvents(await responseSse.text());
+  assert.equal(responseEvents.at(-1)?.type, 'response.completed');
+  assert.deepEqual(responseEvents.at(-1)?.data.response.text.format, {
+    type: 'json_schema',
+    name: 'qa_response',
+    schema,
+    strict: true,
+  });
+
+  let deepSchema: Record<string, unknown> = { type: 'string' };
+  for (let depth = 0; depth < 17; depth += 1) {
+    deepSchema = { type: 'object', properties: { child: deepSchema } };
+  }
+  const oversizedSchema = {
+    type: 'object',
+    description: 'x'.repeat(70_000),
+  };
+
+  const invalidFormats: Array<{ path: string; body: Record<string, unknown>; match: RegExp }> = [
+    {
+      path: '/v1/chat/completions',
+      body: {
+        response_format: { type: 'json_object' },
+        messages: [{ role: 'user', content: 'Hi' }],
+      },
+      match: /json_object.*not supported/i,
+    },
+    {
+      path: '/v1/chat/completions',
+      body: {
+        response_format: {
+          type: 'json_schema',
+          json_schema: { name: 'qa', schema, strict: false },
+        },
+        messages: [{ role: 'user', content: 'Hi' }],
+      },
+      match: /strict=false is not supported/i,
+    },
+    {
+      path: '/v1/chat/completions',
+      body: {
+        response_format: {
+          type: 'json_schema',
+          json_schema: { name: 'qa', schema: oversizedSchema },
+        },
+        messages: [{ role: 'user', content: 'Hi' }],
+      },
+      match: /65536 byte size limit/i,
+    },
+    {
+      path: '/v1/responses',
+      body: {
+        input: 'Hi',
+        text: { format: { type: 'json_schema', name: 'deep', schema: deepSchema } },
+      },
+      match: /maximum nesting depth/i,
+    },
+    {
+      path: '/v1/responses',
+      body: {
+        input: 'Hi',
+        text: { format: { type: 'text', extra: true } },
+      },
+      match: /extra is not supported/i,
+    },
+  ];
+  for (const entry of invalidFormats) {
+    const res = await authorizedFetch(base + entry.path, {
+      method: 'POST',
+      body: JSON.stringify(entry.body),
+    });
+    assert.equal(res.status, 400, JSON.stringify(entry.body));
+    const json = (await res.json()) as { error: { message: string; code: string } };
+    assert.match(json.error.message, entry.match);
+    assert.equal(json.error.code, 'invalid_request_error');
+  }
+});
+
+test('accepts OpenAI null and no-op defaults, Responses temperature/top_p parity, and Koharu 0.61.2 flow', async (context) => {
+  const { base } = await startFixture(context);
+
+  const chat = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      model: 'gpt-5.6-sol',
+      stream: null,
+      n: null,
+      tools: null,
+      tool_choice: null,
+      store: null,
+      parallel_tool_calls: null,
+      stream_options: null,
+      modalities: null,
+      response_format: null,
+      stop: [],
+      presence_penalty: 0,
+      frequency_penalty: 0,
+      logprobs: false,
+      user: 'koharu-client',
+      metadata: { app: 'koharu' },
+      messages: [{ role: 'user', content: 'Hello' }],
+    }),
+  });
+  assert.equal(chat.status, 200);
+
+  const chatNullStop = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      stop: null,
+      messages: [{ role: 'user', content: 'Hello' }],
+    }),
+  });
+  assert.equal(chatNullStop.status, 200);
+
+  for (const rejected of [
+    { stop: ['END'] },
+    { presence_penalty: 0.5 },
+    { frequency_penalty: -0.5 },
+    { logprobs: true },
+    { user: 'u'.repeat(257) },
+  ]) {
+    const res = await authorizedFetch(base + '/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({ ...rejected, messages: [{ role: 'user', content: 'Hi' }] }),
+    });
+    assert.equal(res.status, 400, JSON.stringify(rejected));
+  }
+
+  const responsesParity = await authorizedFetch(base + '/v1/responses', {
+    method: 'POST',
+    body: JSON.stringify({
+      model: 'gpt-5.6-sol',
+      input: 'Hello',
+      instructions: null,
+      stream: null,
+      store: null,
+      background: null,
+      tools: null,
+      tool_choice: null,
+      parallel_tool_calls: null,
+      truncation: null,
+      text: { format: null },
+      metadata: null,
+      user: 'sdk-user',
+      max_output_tokens: 256,
+      temperature: 0.4,
+      top_p: 0.9,
+    }),
+  });
+  assert.equal(responsesParity.status, 200);
+  assert.equal(
+    responsesParity.headers.get('x-codex-bridge-advisory-parameters'),
+    'max_output_tokens, temperature, top_p',
+  );
+  const responsesJson = (await responsesParity.json()) as {
+    max_output_tokens: null;
+    temperature: null;
+    top_p: null;
+  };
+  assert.equal(responsesJson.max_output_tokens, null);
+  assert.equal(responsesJson.temperature, null);
+  assert.equal(responsesJson.top_p, null);
+
+  // Koharu 0.61.2 E2E: GET /v1/models followed by non-streaming Chat with max_tokens, temperature, and image
+  const modelsRes = await authorizedFetch(base + '/v1/models');
+  assert.equal(modelsRes.status, 200);
+  const modelsJson = (await modelsRes.json()) as {
+    data: Array<{ id: string; input_modalities?: string[] }>;
+  };
+  const visionModel = modelsJson.data.find((entry) => entry.input_modalities?.includes('image'));
+  assert.ok(visionModel);
+  const koharuChat = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      model: visionModel.id,
+      max_tokens: 512,
+      temperature: 0.2,
+      messages: [
+        { role: 'system', content: 'Translate manga bubbles.' },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Translate this bubble.' },
+            { type: 'image_url', image_url: { url: TINY_PNG_DATA_URL } },
+          ],
+        },
+      ],
+    }),
+  });
+  assert.equal(koharuChat.status, 200);
+  assert.equal(
+    koharuChat.headers.get('x-codex-bridge-advisory-parameters'),
+    'max_tokens, temperature',
+  );
+});
+
+test('enforces route-scoped body limits, concurrent body-read cap, and JSON Content-Type', async (context) => {
+  const { base, port } = await startFixture(context, {
+    bodyLimitBytes: 2 * 1024 * 1024,
+    maxConcurrentGenerations: 2,
+  });
+
+  // Wrong Content-Type -> 415
+  for (const routePath of ['/translate', '/v1/chat/completions', '/v1/responses']) {
+    const wrongType = await fetch(base + routePath, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer local-secret',
+        'content-type': 'text/plain',
+      },
+      body: '{}',
+    });
+    assert.equal(wrongType.status, 415, routePath);
+    const body = (await wrongType.json()) as { error: { type: string; code: string; param: null } };
+    assert.equal(body.error.type, 'invalid_request_error');
+    assert.equal(body.error.code, 'unsupported_media_type');
+    assert.equal(body.error.param, null);
+  }
+
+  // /translate enforces 1 MiB cap even when config.bodyLimitBytes is 2 MiB
+  const over1MiB = 'a'.repeat(1_048_600);
+  const translateOver = await authorizedFetch(base + '/translate', {
+    method: 'POST',
+    body: JSON.stringify({ text: over1MiB }),
+  });
+  assert.equal(translateOver.status, 413);
+
+  // >1 MiB inline payload succeeds on /v1/chat/completions (padded whitespace inside valid JSON)
+  const paddedVisionPayload =
+    JSON.stringify({
+      model: 'gpt-5.6-sol',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Hi' },
+            { type: 'image_url', image_url: { url: TINY_PNG_DATA_URL } },
+          ],
+        },
+      ],
+    }) + ' '.repeat(1_100_000);
+  assert.ok(Buffer.byteLength(paddedVisionPayload) > 1_048_576);
+  const chatLarge = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: paddedVisionPayload,
+  });
+  assert.equal(chatLarge.status, 200);
+
+  // Concurrent body-read cap: maxConcurrentGenerations=2 -> maxConcurrentBodyReads=4
+  const openRequests: http.ClientRequest[] = [];
+  const opened: Promise<void>[] = [];
+  for (let index = 0; index < 4; index += 1) {
+    opened.push(
+      new Promise<void>((resolve) => {
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/v1/chat/completions',
+          headers: {
+            host: '127.0.0.1:' + port,
+            authorization: 'Bearer local-secret',
+            'content-type': 'application/json',
+            'transfer-encoding': 'chunked',
+          },
+        });
+        req.on('error', () => undefined);
+        req.write('{', () => resolve());
+        openRequests.push(req);
+      }),
+    );
+  }
+  await Promise.all(opened);
+  await new Promise<void>((resolve) => setTimeout(resolve, 25));
+
+  try {
+    const fifthChat = await authorizedFetch(base + '/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'Busy' }] }),
+    });
+    assert.equal(fifthChat.status, 429);
+    const fifthBody = (await fifthChat.json()) as { error: { code: string } };
+    assert.equal(fifthBody.error.code, 'rate_limit_exceeded');
+
+    // /translate must NOT be blocked by Chat/Responses concurrent body-read cap
+    const translateWhileBusy = await authorizedFetch(base + '/translate', {
+      method: 'POST',
+      body: JSON.stringify({ text: 'Still works' }),
+    });
+    assert.equal(translateWhileBusy.status, 200);
+  } finally {
+    for (const req of openRequests) {
+      req.destroy();
+    }
+  }
+});
+
+test('maps moderation to content_filter on sync and streaming Chat completions', async (context) => {
+  const { base } = await startFixture(context);
+
+  const sync = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      messages: [{ role: 'user', content: 'MODERATED' }],
+    }),
+  });
+  assert.equal(sync.status, 200);
+  const syncJson = (await sync.json()) as {
+    choices: Array<{ finish_reason: string; message: { content: string } }>;
+  };
+  assert.equal(syncJson.choices[0]?.finish_reason, 'content_filter');
+  assert.equal(syncJson.choices[0]?.message.content, 'Filtered');
+
+  const sse = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      stream: true,
+      messages: [{ role: 'user', content: 'MODERATED' }],
+    }),
+  });
+  assert.equal(sse.status, 200);
+  const frames = parseDataFrames(await sse.text());
+  assert.equal(frames.at(-1), '[DONE]');
+  const chunks = frames.slice(0, -1).map((frame) => JSON.parse(frame));
+  assert.equal(chunks.at(-1).choices[0].finish_reason, 'content_filter');
+});
+
+test('classifies typed Codex and ImageInput errors and returns 404 model_not_found on GET /v1/models/{unknown}', async (context) => {
+  const { base, runner } = await startFixture(context);
+
+  const knownModel = await authorizedFetch(base + '/v1/models/gpt-5.6-sol');
+  assert.equal(knownModel.status, 200);
+
+  const unknownModel = await authorizedFetch(base + '/v1/models/gpt-5.5-codex');
+  assert.equal(unknownModel.status, 404);
+  const unknownJson = (await unknownModel.json()) as {
+    error: { type: string; param: null; code: string };
+  };
+  assert.equal(unknownJson.error.type, 'invalid_request_error');
+  assert.equal(unknownJson.error.param, null);
+  assert.equal(unknownJson.error.code, 'model_not_found');
+
+  const invalidModelSyntax = await authorizedFetch(base + '/v1/models/bad%2Fid');
+  assert.equal(invalidModelSyntax.status, 400);
+
+  const errorCases: Array<{
+    error: Error;
+    status: number;
+    type: string;
+    code: string;
+  }> = [
+    {
+      error: new CodexContextLengthError('Context window exceeded'),
+      status: 400,
+      type: 'invalid_request_error',
+      code: 'context_length_exceeded',
+    },
+    {
+      error: new CodexPolicyError('Content filtered'),
+      status: 400,
+      type: 'invalid_request_error',
+      code: 'content_filter',
+    },
+    {
+      error: new CodexRateLimitError('Rate limited'),
+      status: 429,
+      type: 'codex_bridge_error',
+      code: 'rate_limit_exceeded',
+    },
+    {
+      error: new GenerationQueueFullError(),
+      status: 429,
+      type: 'codex_bridge_error',
+      code: 'rate_limit_exceeded',
+    },
+    {
+      error: new TranslationQueueFullError(),
+      status: 429,
+      type: 'codex_bridge_error',
+      code: 'rate_limit_exceeded',
+    },
+    {
+      error: new CodexAuthenticationError('Not logged in'),
+      status: 503,
+      type: 'codex_bridge_error',
+      code: 'service_unavailable',
+    },
+    {
+      error: new ModelUnavailableError('No model'),
+      status: 503,
+      type: 'codex_bridge_error',
+      code: 'service_unavailable',
+    },
+    {
+      error: new CodexUpstreamError('Bad gateway', 502),
+      status: 502,
+      type: 'codex_bridge_error',
+      code: 'upstream_error',
+    },
+    {
+      error: new CodexUpstreamError('Upstream unavailable', 503),
+      status: 503,
+      type: 'codex_bridge_error',
+      code: 'upstream_error',
+    },
+    {
+      error: new CodexTurnTimeoutError('Turn timed out'),
+      status: 504,
+      type: 'codex_bridge_error',
+      code: 'timeout',
+    },
+    {
+      error: new CodexRequestTimeoutError('turn/start'),
+      status: 504,
+      type: 'codex_bridge_error',
+      code: 'timeout',
+    },
+    {
+      error: new CodexCancelledError('Cancelled'),
+      status: 499,
+      type: 'codex_bridge_error',
+      code: 'request_cancelled',
+    },
+    {
+      error: new CodexProtocolError('Protocol error', 'generation'),
+      status: 502,
+      type: 'codex_bridge_error',
+      code: 'protocol_error',
+    },
+    {
+      error: new ImageInputError('Image too large', 'image_too_large', 413),
+      status: 413,
+      type: 'invalid_request_error',
+      code: 'image_too_large',
+    },
+    {
+      error: new ImageInputError('Image download failed', 'download_failed', 502),
+      status: 502,
+      type: 'codex_bridge_error',
+      code: 'download_failed',
+    },
+    {
+      error: new ImageInputError('Image fetch timed out', 'timeout', 504),
+      status: 504,
+      type: 'codex_bridge_error',
+      code: 'timeout',
+    },
+  ];
+
+  for (const testCase of errorCases) {
+    runner.customRunTextError = testCase.error;
+    const res = await authorizedFetch(base + '/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({
+        messages: [{ role: 'user', content: 'CUSTOM_PRE_READY_ERROR' }],
+      }),
+    });
+    assert.equal(res.status, testCase.status, testCase.code);
+    const json = (await res.json()) as {
+      error: { type: string; param: null; code: string };
+    };
+    assert.equal(json.error.type, testCase.type, testCase.code);
+    assert.equal(json.error.param, null, testCase.code);
+    assert.equal(json.error.code, testCase.code, testCase.code);
+  }
+
+  runner.customRunTextError = new CodexContextLengthError('Too long');
+  const streamErr = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      stream: true,
+      messages: [{ role: 'user', content: 'CUSTOM_STREAM_ERROR' }],
+    }),
+  });
+  const streamFrames = parseDataFrames(await streamErr.text());
+  const errPayload = JSON.parse(streamFrames.at(-1) ?? '{}') as {
+    error?: { code?: string; param?: null; type?: string };
+  };
+  assert.equal(errPayload.error?.code, 'context_length_exceeded');
+  assert.equal(errPayload.error?.param, null);
+  assert.equal(errPayload.error?.type, 'invalid_request_error');
+  runner.customRunTextError = null;
+});
+
 async function startFixture(
   context: TestContext,
   options: {
     localToken?: string | null;
     bodyLimitBytes?: number;
+    maxConcurrentGenerations?: number;
+    imageResolver?: ImageInputResolver;
     status?: {
       getStatus(): Promise<{
         ready: boolean;
@@ -1133,11 +2010,18 @@ async function startFixture(
   if (options.bodyLimitBytes !== undefined) {
     config.bodyLimitBytes = options.bodyLimitBytes;
   }
+  if (options.maxConcurrentGenerations !== undefined) {
+    config.maxConcurrentGenerations = options.maxConcurrentGenerations;
+  }
   const cache = new TranslationCache(config.cacheFile, 100);
   await cache.initialize();
   const runner = new HttpFakeRunner();
   const translations = new TranslationService(config, runner, cache);
-  const generations = new GenerationService(config, runner);
+  const generations = new GenerationService(
+    config,
+    runner,
+    options.imageResolver ?? new SafeImageInputResolver(),
+  );
   const status = options.status ?? {
     async getStatus() {
       return { ready: true, authMode: 'chatgpt', planType: 'test' };
@@ -1298,6 +2182,7 @@ function model(
   runtimeModel: string,
   isDefault = false,
   efforts: string[] = ['low'],
+  inputModalities: string[] = ['text'],
 ): CodexModel {
   return {
     id,
@@ -1306,7 +2191,7 @@ function model(
     isDefault,
     defaultReasoningEffort: 'low',
     supportedReasoningEfforts: efforts.map((reasoningEffort) => ({ reasoningEffort })),
-    inputModalities: ['text'],
+    inputModalities,
   };
 }
 

@@ -6,13 +6,30 @@ import type {
   StructuredRunner,
   TextRunOptions,
 } from '../src/app-server-client.js';
-import { GenerationService } from '../src/generation-service.js';
+import {
+  GenerationCancelledError,
+  GenerationQueueFullError,
+  GenerationService,
+} from '../src/generation-service.js';
 import type { AppConfig } from '../src/config.js';
+import {
+  ImageInputError,
+  SafeImageInputResolver,
+  type ImageInputResolver,
+  type ImageResolutionOptions,
+  type ResolvedImageInput,
+} from '../src/image-input.js';
 import { InputError } from '../src/translation-service.js';
 import type {
   CodexModel,
   CodexModelSelection,
+  StructuredOutputFormat,
 } from '../src/types.js';
+
+const TINY_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+const TINY_PNG_DATA_URL = 'data:image/png;base64,' + TINY_PNG_BASE64;
+const TINY_PNG_AS_JPEG_DATA_URL = 'data:image/jpeg;base64,' + TINY_PNG_BASE64;
 
 const TEST_MODELS: CodexModel[] = [
   {
@@ -28,7 +45,7 @@ const TEST_MODELS: CodexModel[] = [
       { reasoningEffort: 'max' },
       { reasoningEffort: 'ultra' },
     ],
-    inputModalities: ['text'],
+    inputModalities: ['text', 'image'],
   },
   {
     id: 'gpt-5.6-luna',
@@ -59,7 +76,7 @@ class GenerationFakeRunner implements StructuredRunner {
     prompt: string,
     selection: CodexModelSelection,
     options: TextRunOptions,
-  ) => Promise<{ content: string; usage: null }> = async (prompt) => ({
+  ) => Promise<{ content: string; usage: null; moderated?: boolean }> = async (prompt) => ({
     content: 'G:' + prompt,
     usage: null,
   });
@@ -89,7 +106,7 @@ class GenerationFakeRunner implements StructuredRunner {
     prompt: string,
     selection: CodexModelSelection,
     options: TextRunOptions = {},
-  ): Promise<{ content: string; usage: null }> {
+  ): Promise<{ content: string; usage: null; moderated?: boolean }> {
     this.textCalls.push({ prompt, selection: { ...selection }, options });
     await options.onReady?.();
     return this.runTextImpl(prompt, selection, options);
@@ -315,7 +332,7 @@ test('separates Responses instructions from sanitized App Server history', async
   assert.equal(simple.input, 'Plain string input');
 });
 
-test('requires the final Chat and Responses message to be user text', async () => {
+test('requires the final Chat and Responses conversational message to be a user message', async () => {
   const service = new GenerationService(testConfig(), new GenerationFakeRunner());
 
   await assert.rejects(
@@ -324,14 +341,29 @@ test('requires the final Chat and Responses message to be user text', async () =
       { role: 'assistant', content: 'Answer' },
     ]),
     (error: unknown) =>
-      error instanceof InputError && /final message must be a user text message/i.test(error.message),
+      error instanceof InputError &&
+      /Assistant prefill is not supported; the final message must be a user message/i.test(
+        error.message,
+      ),
+  );
+  await assert.rejects(
+    service.prepareChat([
+      { role: 'user', content: 'Question' },
+      { role: 'assistant', content: 'Answer' },
+      { role: 'system', content: 'Trailing rules' },
+    ]),
+    (error: unknown) =>
+      error instanceof InputError &&
+      /Assistant prefill is not supported; the final message must be a user message/i.test(
+        error.message,
+      ),
   );
   await assert.rejects(
     service.prepareResponse([
       { type: 'message', role: 'system', content: 'Rules' },
     ]),
     (error: unknown) =>
-      error instanceof InputError && /final message must be a user text message/i.test(error.message),
+      error instanceof InputError && /final message must be a user message/i.test(error.message),
   );
 });
 
@@ -341,8 +373,48 @@ test('rejects unsupported content, roles, response items, instructions, and mode
     { messages: [] },
     { messages: [{ role: 'tool', content: 'result' }] },
     { messages: [{ role: 'user', content: [{ type: 'image_url', image_url: 'x' }] }] },
+    {
+      messages: [
+        {
+          role: 'user',
+          content: [{ type: 'image_url', image_url: { url: TINY_PNG_DATA_URL, extra: true } }],
+        },
+      ],
+    },
+    {
+      messages: [
+        {
+          role: 'assistant',
+          content: [{ type: 'image_url', image_url: { url: TINY_PNG_DATA_URL } }],
+        },
+        { role: 'user', content: 'Hello' },
+      ],
+    },
+    {
+      messages: [
+        {
+          role: 'system',
+          content: [{ type: 'image_url', image_url: { url: TINY_PNG_DATA_URL } }],
+        },
+        { role: 'user', content: 'Hello' },
+      ],
+    },
+    {
+      messages: [
+        { role: 'assistant', content: 'Sorry', refusal: 'policy' },
+        { role: 'user', content: 'Hello' },
+      ],
+    },
+    {
+      messages: [
+        { role: 'assistant', content: 'Calling', tool_calls: [{ id: '1' }] },
+        { role: 'user', content: 'Hello' },
+      ],
+    },
     { messages: [{ role: 'user', content: [] }] },
+    { messages: [{ role: 'user', content: [{}] }] },
     { messages: [{ role: 'user', content: [{ type: 'text', text: 1 }] }] },
+    { messages: [{ role: 'user', content: [{ type: 'input_audio', data: 'abc' }] }] },
     { messages: [{ role: 'user', content: 'Hello' }], model: 42 },
     { messages: [{ role: 'user', content: 'Hello' }], model: '   ' },
   ];
@@ -367,8 +439,27 @@ test('rejects unsupported content, roles, response items, instructions, and mode
         {
           type: 'message',
           role: 'user',
-          content: [{ type: 'input_image', image_url: 'https://example.invalid/image.png' }],
+          content: [{ type: 'input_image', file_id: 'file-123' }],
         },
+      ],
+    },
+    {
+      input: [
+        {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_image', image_url: TINY_PNG_DATA_URL, extra: 1 }],
+        },
+      ],
+    },
+    {
+      input: [
+        {
+          type: 'message',
+          role: 'developer',
+          content: [{ type: 'input_image', image_url: TINY_PNG_DATA_URL }],
+        },
+        { type: 'message', role: 'user', content: 'Hi' },
       ],
     },
     { input: 'Hello', instructions: ['not', 'a', 'string'] },
@@ -543,11 +634,300 @@ test('rejects generation queue overflow before marking a request ready', async (
   let ready = false;
   await assert.rejects(
     service.generate(prepared, { onReady: () => { ready = true; } }),
-    /queue is full/i,
+    (error: unknown) => error instanceof GenerationQueueFullError && /queue is full/i.test(error.message),
   );
   assert.equal(ready, false);
   release.resolve();
   await Promise.all([active, ...queued]);
+});
+
+test('resolves Chat and Responses vision inputs, canonicalizes PNG-as-JPEG, maps detail, and preserves history images', async () => {
+  const runner = new GenerationFakeRunner();
+  const realResolver = new SafeImageInputResolver();
+  const resolveCalls: Array<{ reference: string; maxBytes: number }> = [];
+  const fakeResolver: ImageInputResolver = {
+    async resolve(reference: string, options: ImageResolutionOptions): Promise<ResolvedImageInput> {
+      resolveCalls.push({ reference, maxBytes: options.maxBytes });
+      if (reference.startsWith('data:')) {
+        return realResolver.resolve(reference, options);
+      }
+      return {
+        dataUrl: TINY_PNG_DATA_URL,
+        byteLength: 1_024,
+      };
+    },
+  };
+  const service = new GenerationService(testConfig(), runner, fakeResolver);
+
+  const chatPrepared = await service.prepareChat(
+    [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Earlier screenshot' },
+          {
+            type: 'image_url',
+            image_url: { url: TINY_PNG_AS_JPEG_DATA_URL, detail: 'low' },
+          },
+        ],
+      },
+      {
+        role: 'assistant',
+        content: 'I see a screenshot.',
+        refusal: null,
+        annotations: [],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Compare with ' },
+          {
+            type: 'image_url',
+            image_url: { url: 'https://cdn.example/frame.png', detail: 'auto' },
+          },
+          { type: 'text', text: ' and same URL again' },
+          {
+            type: 'image_url',
+            image_url: { url: 'https://cdn.example/frame.png', detail: 'high' },
+          },
+        ],
+      },
+    ],
+    'gpt-5.6-sol',
+  );
+
+  assert.equal(chatPrepared.imageDetailFallback, 'low->high');
+  assert.equal(resolveCalls.length, 2, 'identical URLs within one request must resolve once');
+  assert.deepEqual(chatPrepared.historyItems, [
+    {
+      type: 'message',
+      role: 'user',
+      content: [
+        { type: 'input_text', text: 'Earlier screenshot' },
+        { type: 'input_image', image_url: TINY_PNG_DATA_URL, detail: 'high' },
+      ],
+    },
+    {
+      type: 'message',
+      role: 'assistant',
+      content: [{ type: 'output_text', text: 'I see a screenshot.' }],
+    },
+  ]);
+  assert.equal(chatPrepared.input, 'Compare with  and same URL again');
+  assert.deepEqual(chatPrepared.inputItems, [
+    { type: 'text', text: 'Compare with ' },
+    { type: 'image', url: TINY_PNG_DATA_URL, detail: 'original' },
+    { type: 'text', text: ' and same URL again' },
+    { type: 'image', url: TINY_PNG_DATA_URL, detail: 'high' },
+  ]);
+
+  const responsePrepared = await service.prepareResponse(
+    [
+      {
+        type: 'message',
+        id: 'msg_prev',
+        status: 'completed',
+        role: 'assistant',
+        content: [
+          {
+            type: 'output_text',
+            text: 'Echoed assistant response',
+            annotations: [{ type: 'url_citation' }],
+            logprobs: [{ token: 'Echoed' }],
+          },
+        ],
+      },
+      {
+        type: 'message',
+        role: 'user',
+        content: [
+          { type: 'input_image', image_url: TINY_PNG_DATA_URL, file_id: null, detail: null },
+          { type: 'input_text', text: 'Describe this' },
+        ],
+      },
+    ],
+    null,
+    'gpt-5.6-sol',
+  );
+
+  assert.equal(responsePrepared.imageDetailFallback, undefined);
+  assert.deepEqual(responsePrepared.historyItems, [
+    {
+      type: 'message',
+      role: 'assistant',
+      content: [{ type: 'output_text', text: 'Echoed assistant response' }],
+    },
+  ]);
+  assert.deepEqual(responsePrepared.inputItems, [
+    { type: 'image', url: TINY_PNG_DATA_URL, detail: 'original' },
+    { type: 'text', text: 'Describe this' },
+  ]);
+  assert.equal(responsePrepared.input, 'Describe this');
+});
+
+test('preserves PocketRisu speaker names on multimodal user messages and trailing instructions', async () => {
+  const service = new GenerationService(
+    testConfig(),
+    new GenerationFakeRunner(),
+    new SafeImageInputResolver(),
+  );
+
+  const textAndImage = await service.prepareChat(
+    [
+      {
+        role: 'user',
+        name: 'pocket_user',
+        content: [
+          { type: 'image_url', image_url: { url: TINY_PNG_DATA_URL } },
+          { type: 'text', text: 'Look at this' },
+        ],
+      },
+      { role: 'system', content: 'Trailing system rule' },
+      { role: 'developer', content: 'Trailing developer rule' },
+    ],
+    'gpt-5.6-sol',
+  );
+  assert.deepEqual(textAndImage.inputItems, [
+    { type: 'image', url: TINY_PNG_DATA_URL, detail: 'original' },
+    { type: 'text', text: '[speaker: pocket_user]\nLook at this' },
+  ]);
+  assert.equal(textAndImage.input, '[speaker: pocket_user]\nLook at this');
+  assert.equal(textAndImage.systemInstructions, 'Trailing system rule');
+  assert.equal(textAndImage.developerInstructions, 'Trailing developer rule');
+
+  const imageOnly = await service.prepareChat(
+    [
+      {
+        role: 'user',
+        name: 'pocket_user',
+        content: [{ type: 'image_url', image_url: { url: TINY_PNG_DATA_URL } }],
+      },
+    ],
+    'gpt-5.6-sol',
+  );
+  assert.deepEqual(imageOnly.inputItems, [
+    { type: 'text', text: '[speaker: pocket_user]\n' },
+    { type: 'image', url: TINY_PNG_DATA_URL, detail: 'original' },
+  ]);
+  assert.equal(imageOnly.input, '[speaker: pocket_user]\n');
+});
+
+test('enforces text-only model capability, 8-image count, 8-MiB total budget, and excludes base64 from text budget', async () => {
+  let resolverCalls = 0;
+  const fakeResolver: ImageInputResolver = {
+    async resolve(reference: string): Promise<ResolvedImageInput> {
+      resolverCalls += 1;
+      if (reference.includes('big')) {
+        return { dataUrl: TINY_PNG_DATA_URL, byteLength: 5 * 1024 * 1024 };
+      }
+      return { dataUrl: TINY_PNG_DATA_URL, byteLength: 100 };
+    },
+  };
+  const service = new GenerationService(
+    testConfig({ maxTextChars: 20 }),
+    new GenerationFakeRunner(),
+    fakeResolver,
+  );
+
+  await assert.rejects(
+    service.prepareChat(
+      [{ role: 'user', content: [{ type: 'image_url', image_url: { url: TINY_PNG_DATA_URL } }] }],
+      'gpt-5.6-luna',
+    ),
+    (error: unknown) => error instanceof InputError && /does not support image input/i.test(error.message),
+  );
+  assert.equal(resolverCalls, 0, 'text-only models must fail before resolving images');
+
+  const nineImages = Array.from({ length: 9 }, (_, index) => ({
+    type: 'image_url',
+    image_url: { url: 'https://cdn.example/' + index + '.png' },
+  }));
+  await assert.rejects(
+    service.prepareChat([{ role: 'user', content: nineImages }], 'gpt-5.6-sol'),
+    (error: unknown) => error instanceof InputError && /at most 8 images/i.test(error.message),
+  );
+  assert.equal(resolverCalls, 0);
+
+  await assert.rejects(
+    service.prepareChat(
+      [
+        {
+          role: 'user',
+          content: [
+            { type: 'image_url', image_url: { url: 'https://cdn.example/big.png' } },
+            { type: 'image_url', image_url: { url: 'https://cdn.example/big.png' } },
+          ],
+        },
+      ],
+      'gpt-5.6-sol',
+    ),
+    (error: unknown) =>
+      error instanceof ImageInputError &&
+      error.code === 'image_too_large' &&
+      error.statusCode === 413 &&
+      /byte limit/i.test(error.message),
+  );
+  assert.equal(resolverCalls, 1, 'duplicate URL must resolve once while counting both occurrences toward 8 MiB');
+
+  const prepared = await service.prepareChat(
+    [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'short text' },
+          { type: 'image_url', image_url: { url: TINY_PNG_DATA_URL } },
+        ],
+      },
+    ],
+    'gpt-5.6-sol',
+  );
+  assert.equal(prepared.input, 'short text');
+});
+
+test('passes outputSchema and propagates moderated flag and abort cancellation', async () => {
+  const runner = new GenerationFakeRunner();
+  runner.runTextImpl = async () => ({
+    content: '{"ok":true}',
+    usage: null,
+    moderated: true,
+  });
+  const service = new GenerationService(testConfig(), runner);
+  const schema = {
+    type: 'object',
+    properties: { ok: { type: 'boolean' } },
+    required: ['ok'],
+    additionalProperties: false,
+  };
+  const responseFormat: StructuredOutputFormat = {
+    type: 'json_schema',
+    name: 'result_schema',
+    schema,
+    strict: true,
+  };
+
+  const prepared = await service.prepareChat(
+    [{ role: 'user', content: 'Return JSON' }],
+    'gpt-5.6-sol',
+    {},
+    { responseFormat },
+  );
+  assert.deepEqual(prepared.outputSchema, schema);
+  assert.deepEqual(prepared.responseFormat, responseFormat);
+
+  const result = await service.generate(prepared);
+  assert.deepEqual(runner.textCalls.at(-1)?.options.outputSchema, schema);
+  assert.equal(result.moderated, true);
+
+  const abortedController = new AbortController();
+  abortedController.abort();
+  await assert.rejects(
+    service.prepareChat([{ role: 'user', content: 'Hi' }], 'gpt-5.6-sol', {}, abortedController.signal),
+    (error: unknown) => error instanceof GenerationCancelledError && /cancelled/i.test(error.message),
+  );
+  await assert.rejects(
+    service.generate(prepared, { signal: abortedController.signal }),
+    (error: unknown) => error instanceof GenerationCancelledError && /cancelled/i.test(error.message),
+  );
 });
 
 function cloneModel(model: CodexModel): CodexModel {
@@ -582,6 +962,43 @@ function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     ...overrides,
   };
 }
+
+test('enforces structural message and content-part limits on Chat and Responses', async () => {
+  const service = new GenerationService(testConfig(), new GenerationFakeRunner());
+  await assert.rejects(
+    () =>
+      service.prepareChat(
+        Array.from({ length: 513 }, () => ({ role: 'user', content: '' })),
+        'gpt-5.6-sol',
+      ),
+    (error: unknown) =>
+      error instanceof InputError && /at most 512 messages/i.test(error.message),
+  );
+  await assert.rejects(
+    () =>
+      service.prepareResponse(
+        Array.from({ length: 513 }, () => ({ role: 'user', content: '' })),
+        undefined,
+        'gpt-5.6-sol',
+      ),
+    (error: unknown) =>
+      error instanceof InputError && /at most 512 messages/i.test(error.message),
+  );
+  await assert.rejects(
+    () =>
+      service.prepareChat(
+        [
+          {
+            role: 'user',
+            content: Array.from({ length: 2049 }, () => ({ type: 'text', text: '' })),
+          },
+        ],
+        'gpt-5.6-sol',
+      ),
+    (error: unknown) =>
+      error instanceof InputError && /at most 2048 content parts/i.test(error.message),
+  );
+});
 
 function deferred<T>(): {
   promise: Promise<T>;

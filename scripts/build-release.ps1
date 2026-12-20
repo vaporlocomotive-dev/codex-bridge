@@ -17,6 +17,56 @@ if (-not (Get-Command node.exe -ErrorAction SilentlyContinue)) {
 if (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) {
     throw "npm.cmd was not found."
 }
+if (-not (Get-Command git.exe -ErrorAction SilentlyContinue)) {
+    throw "git.exe was not found."
+}
+
+function Invoke-GitCommand {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Arguments
+    )
+
+    $previousErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = @(& git.exe -c core.excludesFile=/dev/null @Arguments 2>$null)
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
+    return [pscustomobject]@{
+        ExitCode = $exitCode
+        Output = $output
+    }
+}
+
+$repoRootResult = Invoke-GitCommand -Arguments @("rev-parse", "--show-toplevel")
+$repositoryRootText = ($repoRootResult.Output -join "`n").Trim()
+if ($repoRootResult.ExitCode -ne 0 -or -not $repositoryRootText) {
+    throw "The release must be built from a Git working tree."
+}
+$repositoryRoot = [IO.Path]::GetFullPath($repositoryRootText)
+if (-not $repositoryRoot.Equals([IO.Path]::GetFullPath($root), [StringComparison]::OrdinalIgnoreCase)) {
+    throw "The release script must run from the repository root."
+}
+
+$statusResult = Invoke-GitCommand -Arguments @("status", "--porcelain=v1", "--untracked-files=all")
+if ($statusResult.ExitCode -ne 0) {
+    throw "Unable to inspect the Git working tree."
+}
+$workingTreeChanges = @($statusResult.Output | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+if ($workingTreeChanges.Count -ne 0) {
+    throw "Refusing to build a release from a dirty working tree. Commit or remove all non-ignored changes first."
+}
+
+$ignoredSourceResult = Invoke-GitCommand -Arguments @("ls-files", "--others", "--ignored", "--exclude-standard", "--", "src")
+if ($ignoredSourceResult.ExitCode -ne 0) {
+    throw "Unable to inspect ignored TypeScript source files."
+}
+$ignoredSourceFiles = @($ignoredSourceResult.Output | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+if ($ignoredSourceFiles.Count -ne 0) {
+    throw "Refusing to build a release while ignored files or directories exist under src."
+}
 
 $packageJson = Get-Content -LiteralPath (Join-Path $root "package.json") -Raw | ConvertFrom-Json
 $packageVersion = [string]$packageJson.version
@@ -32,6 +82,53 @@ if ($nodeArchitecture -ne "x64") {
     throw "Only Windows x64 release builds are currently supported. Found: $nodeArchitecture"
 }
 
+function Assert-NoReparsePoints {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Boundary,
+        [switch]$InspectDescendants
+    )
+
+    $fullPath = [IO.Path]::GetFullPath($Path).TrimEnd("\")
+    $fullBoundary = [IO.Path]::GetFullPath($Boundary).TrimEnd("\")
+    $boundaryPrefix = $fullBoundary + "\"
+    if (-not $fullPath.Equals($fullBoundary, [StringComparison]::OrdinalIgnoreCase) -and
+        -not $fullPath.StartsWith($boundaryPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to inspect a path outside ${boundaryPrefix}: $fullPath"
+    }
+
+    $current = $fullPath
+    while (-not $current.Equals($fullBoundary, [StringComparison]::OrdinalIgnoreCase)) {
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+        if ($null -ne $item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing to operate through a reparse point: $current"
+        }
+        $parent = [IO.Directory]::GetParent($current)
+        if ($null -eq $parent) {
+            throw "Unable to prove that a path remains inside the release boundary: $fullPath"
+        }
+        $current = $parent.FullName.TrimEnd("\")
+    }
+
+    if (-not $InspectDescendants -or -not (Test-Path -LiteralPath $fullPath -PathType Container)) {
+        return
+    }
+
+    $pending = New-Object System.Collections.Queue
+    $pending.Enqueue($fullPath)
+    while ($pending.Count -gt 0) {
+        $directory = [string]$pending.Dequeue()
+        foreach ($child in Get-ChildItem -LiteralPath $directory -Force) {
+            if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing to operate on a tree containing a reparse point: $($child.FullName)"
+            }
+            if ($child.PSIsContainer) {
+                $pending.Enqueue($child.FullName)
+            }
+        }
+    }
+}
+
 function Reset-SafeDirectory {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -42,6 +139,8 @@ function Reset-SafeDirectory {
     if (-not $fullPath.StartsWith($fullParent, [StringComparison]::OrdinalIgnoreCase)) {
         throw "Refusing to reset a directory outside ${fullParent}: $fullPath"
     }
+    Assert-NoReparsePoints -Path $AllowedParent -Boundary $root
+    Assert-NoReparsePoints -Path $fullPath -Boundary $root -InspectDescendants
     if (Test-Path -LiteralPath $fullPath) {
         Remove-Item -LiteralPath $fullPath -Recurse -Force
     }
@@ -49,13 +148,72 @@ function Reset-SafeDirectory {
     return $fullPath
 }
 
+function Remove-SafeReleaseItem {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$AllowedParent
+    )
+
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $fullParent = [IO.Path]::GetFullPath($AllowedParent).TrimEnd("\") + "\"
+    if (-not $fullPath.StartsWith($fullParent, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to remove an item outside ${fullParent}: $fullPath"
+    }
+    Assert-NoReparsePoints -Path $AllowedParent -Boundary $root
+    Assert-NoReparsePoints -Path $fullPath -Boundary $root -InspectDescendants
+    if (Test-Path -LiteralPath $fullPath) {
+        Remove-Item -LiteralPath $fullPath -Recurse -Force
+    }
+}
+
+function Assert-NoForbiddenReleaseArtifacts {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+
+    $forbiddenFileNames = @("auth.json", "config.ps1", "token.txt", "translations.jsonl")
+    $forbiddenExtensions = @(".key", ".log", ".p12", ".pem", ".pfx", ".tmp")
+    $forbiddenArtifacts = @(
+        Get-ChildItem -LiteralPath $Path -Recurse -Force | Where-Object {
+            $name = $_.Name.ToLowerInvariant()
+            if ($_.PSIsContainer) {
+                $name -in @(".codex", ".codex-remote-attachments")
+            } else {
+                $name -in $forbiddenFileNames -or
+                    $name -eq ".env" -or
+                    $name -like ".env.*" -or
+                    $_.Extension.ToLowerInvariant() -in $forbiddenExtensions
+            }
+        }
+    )
+    $runtimeData = Join-Path $Path "data"
+    if (Test-Path -LiteralPath $runtimeData) {
+        $forbiddenArtifacts += Get-Item -LiteralPath $runtimeData -Force
+    }
+    if ($forbiddenArtifacts.Count -ne 0) {
+        $fullRoot = [IO.Path]::GetFullPath($Path).TrimEnd("\") + "\"
+        $relativePaths = @(
+            $forbiddenArtifacts | ForEach-Object {
+                $_.FullName.Substring($fullRoot.Length)
+            }
+        )
+        throw "Forbidden credential, cache, or temporary artifacts were staged: $($relativePaths -join ', ')"
+    }
+}
+
+Assert-NoReparsePoints -Path (Join-Path $root "src") -Boundary $root -InspectDescendants
+
+$distRoot = Join-Path $root "dist"
+$compiledRoot = Reset-SafeDirectory -Path (Join-Path $distRoot "src") -AllowedParent $distRoot
 Write-Host "Building TypeScript application..."
 npm.cmd run build
 if ($LASTEXITCODE -ne 0) {
     throw "npm run build failed with exit code $LASTEXITCODE."
 }
+if (-not (Test-Path -LiteralPath (Join-Path $compiledRoot "main.js") -PathType Leaf)) {
+    throw "The TypeScript build did not produce dist\src\main.js."
+}
 
-$distRoot = Join-Path $root "dist"
 $releaseRoot = Reset-SafeDirectory -Path (Join-Path $distRoot "release") -AllowedParent $distRoot
 $stageRoot = Join-Path $releaseRoot "stage"
 $packageRoot = Join-Path $stageRoot "CodexBridge"
@@ -122,18 +280,35 @@ if (-not (Test-Path -LiteralPath $extractedNodeExe -PathType Leaf)) {
 Copy-Item -LiteralPath $extractedNodeExe -Destination $runtimeRoot
 Copy-Item -LiteralPath (Join-Path $nodeDistributionFull "LICENSE") -Destination (Join-Path $licenseRoot "Node.js-LICENSE.txt")
 
-Get-ChildItem -LiteralPath (Join-Path $root "packaging\windows") | ForEach-Object {
-    Copy-Item -LiteralPath $_.FullName -Destination $packageRoot -Recurse
+$portableSourceRoot = Join-Path $root "packaging\windows"
+$portableFiles = @(
+    "Codex Login.cmd",
+    "Copy Local API Key.cmd",
+    "README-FIRST.ko.txt",
+    "Start Codex Bridge.cmd",
+    "tools\copy-local-token.ps1",
+    "tools\login.ps1",
+    "tools\start.ps1"
+)
+foreach ($relativePath in $portableFiles) {
+    $sourcePath = Join-Path $portableSourceRoot $relativePath
+    if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+        throw "Required portable release file is missing: $relativePath"
+    }
+    $destinationPath = Join-Path $packageRoot $relativePath
+    New-Item -ItemType Directory -Path (Split-Path -Parent $destinationPath) -Force | Out-Null
+    Copy-Item -LiteralPath $sourcePath -Destination $destinationPath
 }
 Copy-Item -LiteralPath (Join-Path $root "config.example.ps1") -Destination $packageRoot
 Copy-Item -LiteralPath (Join-Path $root "LICENSE") -Destination $packageRoot
 Copy-Item -LiteralPath (Join-Path $root "THIRD_PARTY_NOTICES.md") -Destination $packageRoot
+Copy-Item -LiteralPath (Join-Path $root "third_party_licenses\openai-codex-NOTICE.txt") -Destination (Join-Path $licenseRoot "OpenAI-Codex-NOTICE.txt")
 Copy-Item -LiteralPath (Join-Path $root "third_party_licenses\openai-codex-Apache-2.0.txt") -Destination (Join-Path $licenseRoot "OpenAI-Codex-Apache-2.0.txt")
 
 $previousErrorAction = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 try {
-    $commitOutput = & git rev-parse HEAD 2>$null
+    $commitOutput = & git.exe -c core.excludesFile=/dev/null rev-parse HEAD 2>$null
 } finally {
     $ErrorActionPreference = $previousErrorAction
 }
@@ -171,6 +346,9 @@ try {
     Pop-Location
 }
 
+Assert-NoReparsePoints -Path $packageRoot -Boundary $root -InspectDescendants
+Assert-NoForbiddenReleaseArtifacts -Path $packageRoot
+
 $zipName = "CodexBridge-v$releaseVersion-windows-x64.zip"
 $zipPath = Join-Path $releaseRoot $zipName
 Compress-Archive -LiteralPath $packageRoot -DestinationPath $zipPath -CompressionLevel Optimal
@@ -178,7 +356,9 @@ $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerIn
 $checksumPath = "$zipPath.sha256"
 Set-Content -LiteralPath $checksumPath -Value "$zipHash  $zipName" -Encoding Ascii
 
-Remove-Item -LiteralPath $stageRoot, $nodeExtractRoot, $nodeArchive, $nodeChecksums -Recurse -Force
+foreach ($cleanupPath in @($stageRoot, $nodeExtractRoot, $nodeArchive, $nodeChecksums)) {
+    Remove-SafeReleaseItem -Path $cleanupPath -AllowedParent $releaseRoot
+}
 
 Write-Host "Release package created:" -ForegroundColor Green
 Write-Host $zipPath

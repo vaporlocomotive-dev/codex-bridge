@@ -30,9 +30,25 @@ export interface TranslationItem {
   placeholders: Array<{ marker: string; value: string }>;
 }
 
+export type ImageDetail = 'auto' | 'low' | 'high' | 'original';
+
+export type GenerationInputPart =
+  | { type: 'text'; text: string }
+  | { type: 'image'; url: string; detail?: ImageDetail };
+
+export interface StructuredOutputFormat {
+  type: 'json_schema';
+  name: string;
+  schema: Record<string, unknown>;
+  strict: true;
+  description?: string;
+}
+
+export type ResponseFormatSpec = { type: 'text' } | StructuredOutputFormat;
+
 export interface ChatMessage {
   role: string;
-  content: unknown;
+  content: string | GenerationInputPart[];
   name?: unknown;
 }
 
@@ -40,6 +56,7 @@ export interface TextGenerationResult {
   content: string;
   model: string;
   usage: TokenUsage | null;
+  moderated?: boolean;
 }
 
 export interface RequestedReasoning {

@@ -7,7 +7,11 @@ import { UnsupportedModelError, type StructuredRunner } from '../src/app-server-
 import { TranslationCache } from '../src/cache.js';
 import type { AppConfig } from '../src/config.js';
 import { protectPlaceholders, restorePlaceholders } from '../src/placeholders.js';
-import { InputError, TranslationService } from '../src/translation-service.js';
+import {
+  InputError,
+  TranslationQueueFullError,
+  TranslationService,
+} from '../src/translation-service.js';
 import type { CodexModel, CodexModelSelection } from '../src/types.js';
 
 const TEST_MODELS: CodexModel[] = [
@@ -375,6 +379,139 @@ test('does not corrupt normal percentage phrases while preserving printf format 
     printfLine,
   );
 });
+
+class BlockingTranslationRunner extends FakeRunner {
+  resolveCount = 0;
+  readonly started = deferred<void>();
+  readonly release = deferred<void>();
+
+  override async resolveModel(requested?: string): Promise<CodexModel> {
+    this.resolveCount += 1;
+    return super.resolveModel(requested);
+  }
+
+  override async runStructured(
+    prompt: string,
+    schema: object,
+    selection: CodexModelSelection,
+  ): Promise<string> {
+    this.started.resolve();
+    await this.release.promise;
+    return super.runStructured(prompt, schema, selection);
+  }
+}
+
+test('deduplicates repeated texts within a single translation request', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-dedupe-test-'));
+  try {
+    const config = testConfig(directory);
+    const cache = new TranslationCache(config.cacheFile, 100);
+    await cache.initialize();
+    const runner = new FakeRunner();
+    const service = new TranslationService(config, runner, cache);
+
+    const result = await service.translate({
+      text: ['Same line', 'Unique line', 'Same line'],
+      source: 'en',
+      target: 'ko',
+    });
+
+    assert.deepEqual(result.translations, [
+      '번역:Same line',
+      '번역:Unique line',
+      '번역:Same line',
+    ]);
+    assert.deepEqual(result.cached, [false, false, false]);
+    assert.equal(runner.calls.length, 1);
+    const payload = JSON.parse(runner.calls[0]?.prompt.split('INPUT_JSON:\n')[1] ?? '[]') as Array<{
+      source_text: string;
+    }>;
+    assert.deepEqual(
+      payload.map((entry) => entry.source_text),
+      ['Same line', 'Unique line'],
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('rejects a multi-text miss atomically when the translation queue lacks capacity', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-queue-test-'));
+  try {
+    const config = { ...testConfig(directory), maxBatchItems: 2, batchWindowMs: 1 };
+    const cache = new TranslationCache(config.cacheFile, 1_000);
+    await cache.initialize();
+    const runner = new BlockingTranslationRunner();
+    const service = new TranslationService(config, runner, cache);
+
+    const active = service.translate({ text: 'active' });
+    await runner.started.promise;
+    const pending = Array.from({ length: 127 }, (_, index) =>
+      service.translate({ text: 'pending-' + index }));
+    await eventually(() => runner.resolveCount >= 128);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    await assert.rejects(
+      service.translate({ text: ['atomic-a', 'atomic-b'] }),
+      (error: unknown) => error instanceof TranslationQueueFullError,
+    );
+
+    runner.release.resolve();
+    await Promise.all([active, ...pending]);
+    assert.ok(runner.calls.every((call) => !/atomic-a|atomic-b/.test(call.prompt)));
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('cancels only the caller wait while shared translation work completes and caches', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-cancel-test-'));
+  try {
+    const config = testConfig(directory);
+    const cache = new TranslationCache(config.cacheFile, 100);
+    await cache.initialize();
+    const runner = new BlockingTranslationRunner();
+    const service = new TranslationService(config, runner, cache);
+    const controller = new AbortController();
+
+    const cancelled = service.translate({ text: 'shared' }, controller.signal);
+    await runner.started.promise;
+    controller.abort(new Error('caller stopped waiting'));
+    await assert.rejects(cancelled, /caller stopped waiting/);
+
+    runner.release.resolve();
+    const joined = await service.translate({ text: 'shared' });
+    assert.deepEqual(joined.cached, [false]);
+    assert.deepEqual(joined.translations, ['번역:shared']);
+
+    const cached = await service.translate({ text: 'shared' });
+    assert.deepEqual(cached.cached, [true]);
+    assert.equal(runner.calls.length, 1);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+function deferred<T>(): {
+  promise: Promise<T>;
+  resolve: (value?: T | PromiseLike<T>) => void;
+} {
+  let resolve!: (value?: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((resolvePromise) => {
+    resolve = resolvePromise as (value?: T | PromiseLike<T>) => void;
+  });
+  return { promise, resolve };
+}
+
+async function eventually(predicate: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (predicate()) {
+      return;
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  assert.fail('Condition was not met before the test deadline');
+}
 
 function testConfig(directory: string): AppConfig {
   return {

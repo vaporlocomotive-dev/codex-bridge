@@ -15,6 +15,8 @@ const MANAGED_ENV = [
   'CODEX_TRANSLATOR_NO_AUTH',
   'CODEX_BRIDGE_PORT',
   'CODEX_TRANSLATOR_PORT',
+  'CODEX_BRIDGE_BODY_LIMIT',
+  'CODEX_TRANSLATOR_BODY_LIMIT',
   'CODEX_BRIDGE_MAX_CONCURRENCY',
   'CODEX_TRANSLATOR_MAX_CONCURRENCY',
   'CODEX_BRIDGE_REASONING_EFFORT',
@@ -137,6 +139,43 @@ test('falls back to safe defaults when optional string or boolean env vars are b
     assert.equal(config.reasoningEffort, 'low');
     assert.equal(config.defaultSource, 'auto');
     assert.equal(config.defaultTarget, 'ko');
+    assert.equal(config.bodyLimitBytes, 12_582_912);
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    }
+  }
+});
+
+test('uses 12 MiB default body limit and enforces 1 KiB..16 MiB bounds', () => {
+  const saved = new Map<string, string | undefined>(
+    MANAGED_ENV.map((name) => [name, process.env[name]]),
+  );
+  try {
+    for (const name of MANAGED_ENV) {
+      delete process.env[name];
+    }
+
+    assert.equal(loadConfig().bodyLimitBytes, 12_582_912);
+
+    process.env.CODEX_TRANSLATOR_BODY_LIMIT = '4194304';
+    assert.equal(loadConfig().bodyLimitBytes, 4_194_304);
+
+    process.env.CODEX_BRIDGE_BODY_LIMIT = '16777216';
+    assert.equal(loadConfig().bodyLimitBytes, 16_777_216);
+
+    process.env.CODEX_BRIDGE_BODY_LIMIT = '1024';
+    assert.equal(loadConfig().bodyLimitBytes, 1_024);
+
+    process.env.CODEX_BRIDGE_BODY_LIMIT = '1023';
+    assert.throws(() => loadConfig(), /CODEX_BRIDGE_BODY_LIMIT must be an integer between 1024 and 16777216/);
+
+    process.env.CODEX_BRIDGE_BODY_LIMIT = '16777217';
+    assert.throws(() => loadConfig(), /CODEX_BRIDGE_BODY_LIMIT must be an integer between 1024 and 16777216/);
   } finally {
     for (const [name, value] of saved) {
       if (value === undefined) {

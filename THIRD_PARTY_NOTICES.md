@@ -13,4 +13,4 @@ Installing dependencies with `npm ci` downloads third-party packages that remain
 
 See each installed package and `package-lock.json` for exact versions and transitive dependency information.
 
-The Windows portable release also bundles the matching official Node.js x64 runtime and the platform-specific Codex executable. Their full license texts are included in the release under `licenses/`.
+The Windows portable release also bundles the matching official Node.js x64 runtime and the platform-specific Codex executable. Their license texts and the Codex upstream attribution notice ([third_party_licenses/openai-codex-NOTICE.txt](third_party_licenses/openai-codex-NOTICE.txt)) are included in the release under `licenses/`.

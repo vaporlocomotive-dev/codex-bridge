@@ -16,6 +16,13 @@ import type {
 
 export class InputError extends Error {}
 
+export class TranslationQueueFullError extends Error {
+  constructor() {
+    super('Translation queue is full');
+    this.name = 'TranslationQueueFullError';
+  }
+}
+
 interface QueueEntry<T> {
   item: T;
   resolve: (value: string) => void;
@@ -34,15 +41,25 @@ class MicroBatcher<T> {
     private readonly processBatch: (items: T[]) => Promise<string[]>,
   ) {}
 
-  enqueue(item: T): Promise<string> {
-    if (this.pending.length >= this.maxItems * 64) {
-      return Promise.reject(new Error('Translation queue is full'));
+  enqueueMany(items: T[]): Promise<string>[] {
+    if (items.length === 0) {
+      return [];
     }
-    const promise = new Promise<string>((resolve, reject) => {
-      this.pending.push({ item, resolve, reject });
+    if (this.pending.length + items.length > this.maxItems * 64) {
+      throw new TranslationQueueFullError();
+    }
+    const queued = items.map((item) => {
+      let resolve!: (value: string) => void;
+      let reject!: (error: Error) => void;
+      const promise = new Promise<string>((resolvePromise, rejectPromise) => {
+        resolve = resolvePromise;
+        reject = rejectPromise;
+      });
+      return { entry: { item, resolve, reject }, promise };
     });
+    this.pending.push(...queued.map(({ entry }) => entry));
     this.schedule();
-    return promise;
+    return queued.map(({ promise }) => promise);
   }
 
   private schedule(): void {
@@ -116,7 +133,10 @@ export class TranslationService {
     );
   }
 
-  async translate(request: TranslationRequest): Promise<TranslationResult> {
+  async translate(
+    request: TranslationRequest,
+    signal?: AbortSignal,
+  ): Promise<TranslationResult> {
     const startedAt = Date.now();
     if (!request || typeof request !== 'object' || Array.isArray(request)) {
       throw new InputError('Request body must be an object');
@@ -150,38 +170,79 @@ export class TranslationService {
     if (texts.length > this.config.maxBatchItems) {
       throw new InputError('Too many texts in one request');
     }
-    const selectedModel = await this.runner.resolveModel(requestedModel);
+    throwIfAborted(signal);
+    const selectedModel = await waitForSignal(
+      this.runner.resolveModel(requestedModel),
+      signal,
+    );
+    throwIfAborted(signal);
 
     const cached: boolean[] = [];
-    const promises = texts.map((text) => {
+    const promises: Array<Promise<string> | undefined> = [];
+    const newItems = new Map<string, TranslationItem>();
+    const keys: Array<string | undefined> = [];
+    texts.forEach((text, index) => {
       if (text.trim() === '') {
         cached.push(true);
-        return Promise.resolve(text);
+        promises[index] = Promise.resolve(text);
+        return;
       }
       const item = createItem(text, source, target, context, glossary, style, selectedModel);
       const hit = this.cache.get(item.key);
       if (hit !== undefined) {
         cached.push(true);
-        return Promise.resolve(hit);
+        promises[index] = Promise.resolve(hit);
+        return;
       }
       cached.push(false);
       const existing = this.inflightTranslations.get(item.key);
       if (existing) {
-        return existing;
+        promises[index] = existing;
+        return;
       }
-      const pending = this.translationBatcher
-        .enqueue(item)
+      keys[index] = item.key;
+      newItems.set(item.key, item);
+    });
+
+    const items = [...newItems.values()];
+    const queued = this.translationBatcher.enqueueMany(items);
+    items.forEach((item, index) => {
+      const queuedPromise = queued[index];
+      if (!queuedPromise) {
+        throw new Error('Translation queue admission failed');
+      }
+      const pending = queuedPromise
         .then(async (value) => {
           await this.cache.set(item.key, value);
           return value;
         })
-        .finally(() => this.inflightTranslations.delete(item.key));
+        .finally(() => {
+          if (this.inflightTranslations.get(item.key) === pending) {
+            this.inflightTranslations.delete(item.key);
+          }
+        });
+      void pending.catch(() => undefined);
       this.inflightTranslations.set(item.key, pending);
+    });
+
+    const waits = Array.from({ length: texts.length }, (_, index) => {
+      const ready = promises[index];
+      if (ready) {
+        return ready;
+      }
+      const key = keys[index];
+      const pending = key ? this.inflightTranslations.get(key) : undefined;
+      if (!pending) {
+        throw new Error('Translation queue admission failed');
+      }
       return pending;
     });
 
+    const allWaits = Promise.all(waits);
+    void allWaits.catch(() => undefined);
+
     return {
-      translations: await Promise.all(promises),
+      translations: await waitForSignal(allWaits, signal),
       cached,
       durationMs: Date.now() - startedAt,
       model: selectedModel.id,
@@ -223,6 +284,49 @@ export class TranslationService {
       return operation();
     }
   }
+}
+
+function waitForSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  if (signal.aborted) {
+    const rejected = Promise.reject(abortSignalError(signal));
+    void promise.catch(() => undefined);
+    return rejected;
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const finish = (operation: () => void) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      operation();
+    };
+    const onAbort = () => finish(() => reject(abortSignalError(signal)));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => finish(() => resolve(value)),
+      (error: unknown) => finish(() => reject(error)),
+    );
+    if (signal.aborted) {
+      onAbort();
+    }
+  });
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw abortSignalError(signal);
+  }
+}
+
+function abortSignalError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new Error('Translation request was cancelled');
 }
 
 function normalizeTexts(value: unknown): string[] {

@@ -372,13 +372,17 @@ function validateChatRequest(body: JsonObject): string[] {
     ['temperature', 'temperature'],
     ['top_p', 'probability'],
   ]);
-  if (body.n !== undefined && body.n !== 1) {
+  if (body.n !== undefined && body.n !== null && body.n !== 1) {
     throw new InputError('Only n=1 is supported');
   }
-  if (body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.length > 0)) {
+  if (
+    body.tools !== undefined &&
+    body.tools !== null &&
+    (!Array.isArray(body.tools) || body.tools.length > 0)
+  ) {
     throw new InputError('Tool calling is not supported');
   }
-  if (body.tool_choice !== undefined && body.tool_choice !== 'none') {
+  if (body.tool_choice !== undefined && body.tool_choice !== null && body.tool_choice !== 'none') {
     throw new InputError('Only tool_choice="none" is supported');
   }
   if (body.store !== undefined && body.store !== null && body.store !== false) {
@@ -407,7 +411,7 @@ function validateChatRequest(body: JsonObject): string[] {
     'prediction',
     'web_search_options',
   ]);
-  if (body.stream_options !== undefined) {
+  if (body.stream_options !== undefined && body.stream_options !== null) {
     if (body.stream !== true) {
       throw new InputError('stream_options requires stream=true');
     }
@@ -423,7 +427,7 @@ function validateChatRequest(body: JsonObject): string[] {
       throw new InputError('stream_options supports only include_usage');
     }
   }
-  if (body.modalities !== undefined) {
+  if (body.modalities !== undefined && body.modalities !== null) {
     if (
       !Array.isArray(body.modalities) ||
       body.modalities.length !== 1 ||
@@ -432,7 +436,7 @@ function validateChatRequest(body: JsonObject): string[] {
       throw new InputError('Only text output is supported');
     }
   }
-  if (body.response_format !== undefined) {
+  if (body.response_format !== undefined && body.response_format !== null) {
     const format = body.response_format;
     if (
       !format ||
@@ -460,13 +464,25 @@ function validateResponsesRequest(body: JsonObject): string[] {
   if (body.background !== undefined && body.background !== null && body.background !== false) {
     throw new InputError('Background responses are not supported');
   }
-  if (body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.length > 0)) {
+  if (
+    body.tools !== undefined &&
+    body.tools !== null &&
+    (!Array.isArray(body.tools) || body.tools.length > 0)
+  ) {
     throw new InputError('Tool calling is not supported');
   }
-  if (body.tool_choice !== undefined && body.tool_choice !== 'none') {
+  if (
+    body.tool_choice !== undefined &&
+    body.tool_choice !== null &&
+    body.tool_choice !== 'none'
+  ) {
     throw new InputError('Only tool_choice="none" is supported');
   }
-  if (body.parallel_tool_calls !== undefined && body.parallel_tool_calls !== false) {
+  if (
+    body.parallel_tool_calls !== undefined &&
+    body.parallel_tool_calls !== null &&
+    body.parallel_tool_calls !== false
+  ) {
     throw new InputError('parallel_tool_calls is not supported');
   }
   if (body.truncation !== undefined && body.truncation !== 'disabled') {
@@ -482,7 +498,7 @@ function validateResponsesRequest(body: JsonObject): string[] {
     'top_p',
     'service_tier',
   ]);
-  if (body.text !== undefined) {
+  if (body.text !== undefined && body.text !== null) {
     const text = body.text;
     if (!text || typeof text !== 'object' || Array.isArray(text)) {
       throw new InputError('text must be an object');

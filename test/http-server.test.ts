@@ -603,6 +603,131 @@ test('rejects unsupported multimodal, tool, stateful, and invalid model requests
   }
 });
 
+test('treats explicit null compatibility fields as unspecified without weakening junk rejection', async (context) => {
+  const { base, runner } = await startFixture(context);
+
+  const chat = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      model: null,
+      n: null,
+      tools: null,
+      tool_choice: null,
+      modalities: null,
+      response_format: null,
+      stream_options: null,
+      messages: [{ role: 'user', content: 'Hi' }],
+    }),
+  });
+  assert.equal(chat.status, 200);
+  const chatJson = await chat.json() as { choices: Array<{ message: { content: string } }> };
+  assert.equal(chatJson.choices[0]?.message.content, 'G:Hi');
+  assert.equal(runner.textCalls.at(-1)?.model, 'gpt-5.6-sol');
+
+  const responses = await authorizedFetch(base + '/v1/responses', {
+    method: 'POST',
+    body: JSON.stringify({
+      input: 'Hi',
+      model: null,
+      instructions: null,
+      tools: null,
+      tool_choice: null,
+      parallel_tool_calls: null,
+      text: null,
+    }),
+  });
+  assert.equal(responses.status, 200);
+  const responsesJson = await responses.json() as { output_text: string; model: string };
+  assert.equal(responsesJson.output_text, 'G:Hi');
+  assert.equal(responsesJson.model, 'gpt-5.6-sol');
+  assert.equal(runner.textCalls.at(-1)?.systemInstructions, undefined);
+
+  const translate = await authorizedFetch(base + '/translate', {
+    method: 'POST',
+    body: JSON.stringify({
+      text: 'Hello',
+      model: null,
+      source: null,
+      source_lang: null,
+      target: null,
+      target_lang: null,
+      style: null,
+      context: null,
+      glossary: null,
+    }),
+  });
+  assert.equal(translate.status, 200);
+  const translateJson = await translate.json() as { translation: string; model: string };
+  assert.equal(translateJson.translation, 'T:Hello');
+  assert.equal(translateJson.model, 'gpt-5.6-sol');
+
+  const rejects: Array<{ path: string; body: Record<string, unknown> }> = [
+    {
+      path: '/v1/chat/completions',
+      body: { messages: [{ role: 'user', content: 'Hi' }], tools: [{ type: 'function' }] },
+    },
+    {
+      path: '/v1/chat/completions',
+      body: { messages: [{ role: 'user', content: 'Hi' }], tool_choice: 'auto' },
+    },
+    {
+      path: '/v1/chat/completions',
+      body: { messages: [{ role: 'user', content: 'Hi' }], n: 2 },
+    },
+    {
+      path: '/v1/chat/completions',
+      body: { messages: [{ role: 'user', content: 'Hi' }], modalities: ['image'] },
+    },
+    {
+      path: '/v1/chat/completions',
+      body: { messages: [{ role: 'user', content: 'Hi' }], response_format: { type: 'json_object' } },
+    },
+    {
+      path: '/v1/chat/completions',
+      body: {
+        messages: [{ role: 'user', content: 'Hi' }],
+        stream: true,
+        stream_options: { include_usage: 'yes' },
+      },
+    },
+    {
+      path: '/v1/responses',
+      body: { input: 'Hi', tools: [{ type: 'function' }] },
+    },
+    {
+      path: '/v1/responses',
+      body: { input: 'Hi', tool_choice: 'auto' },
+    },
+    {
+      path: '/v1/responses',
+      body: { input: 'Hi', parallel_tool_calls: true },
+    },
+    {
+      path: '/v1/responses',
+      body: { input: 'Hi', text: 'not-an-object' },
+    },
+    {
+      path: '/translate',
+      body: { text: 'Hello', style: 5 },
+    },
+    {
+      path: '/translate',
+      body: { text: 'Hello', context: [1] },
+    },
+    {
+      path: '/translate',
+      body: { text: 'Hello', glossary: [] },
+    },
+  ];
+  for (const fixture of rejects) {
+    const response = await authorizedFetch(base + fixture.path, {
+      method: 'POST',
+      body: JSON.stringify(fixture.body),
+    });
+    assert.equal(response.status, 400, fixture.path + ': ' + JSON.stringify(fixture.body));
+  }
+});
+
 test('terminates failed streams without a successful completion marker', async (context) => {
   const { base } = await startFixture(context);
   const chat = await authorizedFetch(base + '/v1/chat/completions', {

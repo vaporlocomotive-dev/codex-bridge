@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -609,11 +610,12 @@ test(
       home: string;
       resolvedDataDir: string;
     };
-    assert.equal(startObserved.cwd.toLowerCase(), path.resolve(stage).toLowerCase());
-    assert.equal(startObserved.home.toLowerCase(), path.resolve(stage).toLowerCase());
+    const canonicalLower = (value: string) => realpathSync.native(value).toLowerCase();
+    assert.equal(canonicalLower(startObserved.cwd), canonicalLower(stage));
+    assert.equal(canonicalLower(startObserved.home), canonicalLower(stage));
     assert.equal(
-      startObserved.resolvedDataDir.toLowerCase(),
-      path.resolve(relativeDataDir).toLowerCase(),
+      canonicalLower(startObserved.resolvedDataDir),
+      canonicalLower(relativeDataDir),
     );
 
     // Non-destructive wrapper for copy-local-token.ps1 (captures Set-Clipboard without touching user clipboard)

@@ -438,3 +438,342 @@ test(
     );
   },
 );
+
+test(
+  'portable tool scripts begin with UTF-8 BOM and pass Windows PowerShell 5.1 AST parsing',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const toolScripts = [
+      path.join(REPO_ROOT, 'packaging', 'windows', 'tools', 'start.ps1'),
+      path.join(REPO_ROOT, 'packaging', 'windows', 'tools', 'copy-local-token.ps1'),
+      path.join(REPO_ROOT, 'packaging', 'windows', 'tools', 'login.ps1'),
+    ];
+
+    for (const file of toolScripts) {
+      const bytes = await readFile(file);
+      assert.ok(
+        bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf,
+        `${file} must begin with a UTF-8 BOM (0xEF 0xBB 0xBF) for PowerShell 5.1`,
+      );
+    }
+
+    const buildReleaseBytes = await readFile(
+      path.join(REPO_ROOT, 'scripts', 'build-release.ps1'),
+    );
+    assert.ok(
+      !(
+        buildReleaseBytes.length >= 3 &&
+        buildReleaseBytes[0] === 0xef &&
+        buildReleaseBytes[1] === 0xbb &&
+        buildReleaseBytes[2] === 0xbf
+      ),
+      'scripts/build-release.ps1 must remain UTF-8 without BOM',
+    );
+
+    const astCheck = [
+      '$ErrorActionPreference = "Stop"',
+      ...toolScripts.map((file) => {
+        const escaped = file.replace(/'/g, "''");
+        return [
+          '$tokens = $null; $errors = $null',
+          `[void][System.Management.Automation.Language.Parser]::ParseFile('${escaped}', [ref]$tokens, [ref]$errors)`,
+          `if ($errors.Count -gt 0) { throw "Parse error in ${escaped}: $($errors[0].Message)" }`,
+        ].join('\n');
+      }),
+    ].join('\n');
+    const astRun = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', astCheck],
+      { encoding: 'utf8' },
+    );
+    assert.equal(astRun.status, 0, astRun.stderr || astRun.stdout);
+  },
+);
+
+test(
+  'portable start.ps1 and copy-local-token.ps1 ignore whitespace-only env vars and resolve relative paths against root',
+  { skip: process.platform !== 'win32' },
+  async (context) => {
+    const stage = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-ps-rel-stage-'));
+    const otherCwd = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-ps-rel-cwd-'));
+    context.after(() => rm(stage, { recursive: true, force: true }));
+    context.after(() => rm(otherCwd, { recursive: true, force: true }));
+
+    const toolsDir = path.join(stage, 'tools');
+    const runtimeDir = path.join(stage, 'runtime');
+    const codexBinDir = path.join(stage, 'app', 'node_modules', '@openai', 'codex', 'bin');
+    const distSrcDir = path.join(stage, 'app', 'dist', 'src');
+    const defaultDataDir = path.join(stage, 'data');
+    const relativeDataDir = path.join(stage, 'custom-data');
+    const decoyDataDir = path.join(otherCwd, 'custom-data');
+
+    await mkdir(toolsDir, { recursive: true });
+    await mkdir(runtimeDir, { recursive: true });
+    await mkdir(codexBinDir, { recursive: true });
+    await mkdir(distSrcDir, { recursive: true });
+    await mkdir(defaultDataDir, { recursive: true });
+    await mkdir(relativeDataDir, { recursive: true });
+    await mkdir(decoyDataDir, { recursive: true });
+
+    const stagedStartPs1 = path.join(toolsDir, 'start.ps1');
+    const stagedCopyPs1 = path.join(toolsDir, 'copy-local-token.ps1');
+    await copyFile(
+      path.join(REPO_ROOT, 'packaging', 'windows', 'tools', 'start.ps1'),
+      stagedStartPs1,
+    );
+    await copyFile(
+      path.join(REPO_ROOT, 'packaging', 'windows', 'tools', 'copy-local-token.ps1'),
+      stagedCopyPs1,
+    );
+    await copyFile(process.execPath, path.join(runtimeDir, 'node.exe'));
+    await writeFile(
+      path.join(stage, 'app', 'package.json'),
+      JSON.stringify({ name: 'codex-bridge-rel-test', private: true, type: 'module' }),
+      'utf8',
+    );
+    await writeFile(
+      path.join(codexBinDir, 'codex.js'),
+      'process.exit(0);\n',
+      'utf8',
+    );
+    await writeFile(
+      path.join(distSrcDir, 'main.js'),
+      [
+        "import { writeFileSync } from 'node:fs';",
+        "import path from 'node:path';",
+        'writeFileSync(',
+        '  process.env.TEST_RESULT_FILE,',
+        '  JSON.stringify({',
+        '    cwd: process.cwd(),',
+        "    home: process.env.CODEX_BRIDGE_HOME ?? '',",
+        "    resolvedDataDir: path.resolve(process.env.CODEX_BRIDGE_DATA_DIR || ''),",
+        '  }),',
+        "  'utf8',",
+        ');',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const defaultToken = 'default-data-token-0123456789abcdef';
+    const relativeToken = 'relative-data-token-0123456789abcdef';
+    await writeFile(path.join(defaultDataDir, 'token.txt'), `${defaultToken}\n`, 'utf8');
+    await writeFile(path.join(relativeDataDir, 'token.txt'), `${relativeToken}\n`, 'utf8');
+    await writeFile(path.join(decoyDataDir, 'token.txt'), 'decoy-cwd-token-0123456789abcdef\n', 'utf8');
+
+    const cleanEnv = (): NodeJS.ProcessEnv => {
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      for (const key of [
+        'CODEX_BRIDGE_HOME',
+        'CODEX_TRANSLATOR_HOME',
+        'CODEX_BRIDGE_DATA_DIR',
+        'CODEX_TRANSLATOR_DATA_DIR',
+        'CODEX_BRIDGE_HOST',
+        'CODEX_TRANSLATOR_HOST',
+        'CODEX_BRIDGE_PORT',
+        'CODEX_TRANSLATOR_PORT',
+        'CODEX_BRIDGE_TOKEN',
+        'CODEX_TRANSLATOR_TOKEN',
+      ]) {
+        delete env[key];
+      }
+      return env;
+    };
+
+    // 1. start.ps1 invoked from a different working directory ignores whitespace-only host/port/home
+    //    and aligns Node's cwd to $root so relative CODEX_BRIDGE_DATA_DIR resolves against $root.
+    const startResultFile = path.join(stage, 'start-result.json');
+    const startRun = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', stagedStartPs1],
+      {
+        cwd: otherCwd,
+        env: {
+          ...cleanEnv(),
+          CODEX_BRIDGE_HOME: '   ',
+          CODEX_BRIDGE_HOST: '   ',
+          CODEX_BRIDGE_PORT: ' \t ',
+          CODEX_BRIDGE_DATA_DIR: 'custom-data',
+          TEST_RESULT_FILE: startResultFile,
+        },
+        encoding: 'utf8',
+      },
+    );
+    assert.equal(
+      startRun.status,
+      0,
+      `start.ps1 failed with whitespace/relative env:\n${startRun.stdout}\n${startRun.stderr}`,
+    );
+    assert.match(startRun.stdout, /http:\/\/127\.0\.0\.1:8765\/v1/);
+    const startObserved = JSON.parse(await readFile(startResultFile, 'utf8')) as {
+      cwd: string;
+      home: string;
+      resolvedDataDir: string;
+    };
+    assert.equal(startObserved.cwd.toLowerCase(), path.resolve(stage).toLowerCase());
+    assert.equal(startObserved.home.toLowerCase(), path.resolve(stage).toLowerCase());
+    assert.equal(
+      startObserved.resolvedDataDir.toLowerCase(),
+      path.resolve(relativeDataDir).toLowerCase(),
+    );
+
+    // Non-destructive wrapper for copy-local-token.ps1 (captures Set-Clipboard without touching user clipboard)
+    const copyWrapper = path.join(otherCwd, 'run-copy-token.ps1');
+    const clipboardCaptureFile = path.join(otherCwd, 'clipboard.txt');
+    const escapedCopyPs1 = stagedCopyPs1.replace(/'/g, "''");
+    await writeFile(
+      copyWrapper,
+      [
+        '$ErrorActionPreference = "Stop"',
+        'function Set-Clipboard {',
+        '  param([Parameter(ValueFromPipeline = $true)][string]$Value)',
+        '  process {',
+        '    [System.IO.File]::WriteAllText($env:TEST_CLIPBOARD_FILE, $Value, [System.Text.UTF8Encoding]::new($false))',
+        '  }',
+        '}',
+        'function Read-Host {',
+        '  param([string]$Prompt)',
+        '  return ""',
+        '}',
+        `. '${escapedCopyPs1}'`,
+      ].join('\n'),
+      'utf8',
+    );
+
+    // 2. copy-local-token.ps1 ignores whitespace-only env vars and falls back to $root\data\token.txt
+    const copyWhitespaceRun = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', copyWrapper],
+      {
+        cwd: otherCwd,
+        env: {
+          ...cleanEnv(),
+          CODEX_BRIDGE_HOME: '   ',
+          CODEX_BRIDGE_DATA_DIR: '   ',
+          CODEX_BRIDGE_HOST: '   ',
+          CODEX_BRIDGE_PORT: '   ',
+          CODEX_BRIDGE_TOKEN: '   ',
+          TEST_CLIPBOARD_FILE: clipboardCaptureFile,
+        },
+        encoding: 'utf8',
+      },
+    );
+    assert.equal(
+      copyWhitespaceRun.status,
+      0,
+      `copy-local-token.ps1 failed on whitespace-only env:\n${copyWhitespaceRun.stdout}\n${copyWhitespaceRun.stderr}`,
+    );
+    assert.equal(await readFile(clipboardCaptureFile, 'utf8'), defaultToken);
+    assert.match(copyWhitespaceRun.stdout, /http:\/\/127\.0\.0\.1:8765\/v1/);
+
+    // 3. copy-local-token.ps1 resolves relative CODEX_BRIDGE_DATA_DIR against $root, not caller cwd
+    const copyRelativeRun = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', copyWrapper],
+      {
+        cwd: otherCwd,
+        env: {
+          ...cleanEnv(),
+          CODEX_BRIDGE_DATA_DIR: 'custom-data',
+          CODEX_BRIDGE_HOST: '  localhost  ',
+          CODEX_BRIDGE_PORT: ' 9123 ',
+          TEST_CLIPBOARD_FILE: clipboardCaptureFile,
+        },
+        encoding: 'utf8',
+      },
+    );
+    assert.equal(
+      copyRelativeRun.status,
+      0,
+      `copy-local-token.ps1 failed on relative CODEX_BRIDGE_DATA_DIR:\n${copyRelativeRun.stdout}\n${copyRelativeRun.stderr}`,
+    );
+    assert.equal(await readFile(clipboardCaptureFile, 'utf8'), relativeToken);
+    assert.match(copyRelativeRun.stdout, /http:\/\/localhost:9123\/v1/);
+  },
+);
+
+test(
+  'build-release.ps1 writes BOM-free UTF-8 RELEASE-MANIFEST.json parseable by Node.js JSON.parse',
+  { skip: process.platform !== 'win32' },
+  async (context) => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-manifest-ps-test-'));
+    context.after(() => rm(tempDir, { recursive: true, force: true }));
+
+    const buildReleaseSource = await readFile(
+      path.join(REPO_ROOT, 'scripts', 'build-release.ps1'),
+      'utf8',
+    );
+
+    // Source guard: must use WriteAllText with BOM-free UTF8Encoding, never Set-Content -Encoding UTF8
+    assert.doesNotMatch(
+      buildReleaseSource,
+      /Set-Content[^\r\n]*RELEASE-MANIFEST\.json/,
+    );
+    assert.match(
+      buildReleaseSource,
+      /\[System\.IO\.File\]::WriteAllText\(\s*\(Join-Path \$packageRoot "RELEASE-MANIFEST\.json"\),\s*\(\$manifest \| ConvertTo-Json\),\s*\[System\.Text\.UTF8Encoding\]::new\(\$false\)\s*\)/,
+    );
+
+    // Execute the exact manifest-writing snippet from build-release.ps1 under PowerShell 5.1
+    const lines = buildReleaseSource.split(/\r?\n/);
+    const manifestStart = lines.findIndex((line) => line.includes('$manifest = [ordered]@{'));
+    const manifestEnd = lines.findIndex((line) => line.includes('$bundledNode ='));
+    assert.ok(
+      manifestStart >= 0 && manifestEnd > manifestStart,
+      'failed to locate manifest block in scripts/build-release.ps1',
+    );
+    const manifestBlock = lines.slice(manifestStart, manifestEnd).join('\n');
+
+    const manifestScript = path.join(tempDir, 'write-manifest.ps1');
+    await writeFile(
+      manifestScript,
+      [
+        '$ErrorActionPreference = "Stop"',
+        `$packageRoot = '${tempDir.replace(/'/g, "''")}'`,
+        '$releaseVersion = "1.0.0"',
+        '$nodeVersion = "24.0.0"',
+        '$packageJson = [pscustomobject]@{ dependencies = [pscustomobject]@{ "@openai/codex" = "0.179.0" } }',
+        '$commit = "deadbeef"',
+        manifestBlock,
+      ].join('\n'),
+      'utf8',
+    );
+
+    const manifestRun = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', manifestScript],
+      { encoding: 'utf8' },
+    );
+    assert.equal(
+      manifestRun.status,
+      0,
+      `manifest snippet failed:\n${manifestRun.stdout}\n${manifestRun.stderr}`,
+    );
+
+    const manifestBytes = await readFile(path.join(tempDir, 'RELEASE-MANIFEST.json'));
+    assert.ok(
+      !(
+        manifestBytes.length >= 3 &&
+        manifestBytes[0] === 0xef &&
+        manifestBytes[1] === 0xbb &&
+        manifestBytes[2] === 0xbf
+      ),
+      'RELEASE-MANIFEST.json must not start with a UTF-8 BOM',
+    );
+    const parsed = JSON.parse(manifestBytes.toString('utf8')) as {
+      name: string;
+      version: string;
+      architecture: string;
+      nodeVersion: string;
+      codexVersion: string;
+      commit: string;
+      builtAtUtc: string;
+    };
+    assert.equal(parsed.name, 'Codex Bridge');
+    assert.equal(parsed.version, '1.0.0');
+    assert.equal(parsed.architecture, 'windows-x64');
+    assert.equal(parsed.nodeVersion, '24.0.0');
+    assert.equal(parsed.codexVersion, '0.179.0');
+    assert.equal(parsed.commit, 'deadbeef');
+    assert.ok(typeof parsed.builtAtUtc === 'string' && parsed.builtAtUtc.length > 0);
+  },
+);

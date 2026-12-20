@@ -326,7 +326,11 @@ $manifest = [ordered]@{
     commit = $commit
     builtAtUtc = [DateTime]::UtcNow.ToString("o")
 }
-$manifest | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $packageRoot "RELEASE-MANIFEST.json") -Encoding UTF8
+[System.IO.File]::WriteAllText(
+    (Join-Path $packageRoot "RELEASE-MANIFEST.json"),
+    ($manifest | ConvertTo-Json),
+    [System.Text.UTF8Encoding]::new($false)
+)
 
 $bundledNode = Join-Path $runtimeRoot "node.exe"
 $bundledCodex = Join-Path $appRoot "node_modules\@openai\codex\bin\codex.js"

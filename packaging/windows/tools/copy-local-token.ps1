@@ -5,20 +5,28 @@ $configFile = Join-Path $root "config.ps1"
 if (Test-Path -LiteralPath $configFile -PathType Leaf) {
     . $configFile
 }
-if (-not $env:CODEX_BRIDGE_HOME -and -not $env:CODEX_TRANSLATOR_HOME) {
+if ([string]::IsNullOrWhiteSpace($env:CODEX_BRIDGE_HOME) -and [string]::IsNullOrWhiteSpace($env:CODEX_TRANSLATOR_HOME)) {
     $env:CODEX_BRIDGE_HOME = $root
 }
 
 function Get-EnvValue([string]$CurrentName, [string]$LegacyName, [string]$Fallback) {
     $current = [Environment]::GetEnvironmentVariable($CurrentName)
-    if ($null -ne $current) { return $current }
+    if (-not [string]::IsNullOrWhiteSpace($current)) { return $current }
     $legacy = [Environment]::GetEnvironmentVariable($LegacyName)
-    if ($null -ne $legacy) { return $legacy }
+    if (-not [string]::IsNullOrWhiteSpace($legacy)) { return $legacy }
     return $Fallback
 }
 
-$homeDirectory = [IO.Path]::GetFullPath((Get-EnvValue "CODEX_BRIDGE_HOME" "CODEX_TRANSLATOR_HOME" $root))
-$dataDirectory = [IO.Path]::GetFullPath((Get-EnvValue "CODEX_BRIDGE_DATA_DIR" "CODEX_TRANSLATOR_DATA_DIR" (Join-Path $homeDirectory "data")))
+function Resolve-RootPath([string]$Root, [string]$PathValue) {
+    $trimmed = $PathValue.Trim()
+    if ([System.IO.Path]::IsPathRooted($trimmed)) {
+        return [System.IO.Path]::GetFullPath($trimmed)
+    }
+    return [System.IO.Path]::GetFullPath((Join-Path $Root $trimmed))
+}
+
+$homeDirectory = Resolve-RootPath $root (Get-EnvValue "CODEX_BRIDGE_HOME" "CODEX_TRANSLATOR_HOME" $root)
+$dataDirectory = Resolve-RootPath $root (Get-EnvValue "CODEX_BRIDGE_DATA_DIR" "CODEX_TRANSLATOR_DATA_DIR" (Join-Path $homeDirectory "data"))
 $tokenPath = Join-Path $dataDirectory "token.txt"
 $token = (Get-EnvValue "CODEX_BRIDGE_TOKEN" "CODEX_TRANSLATOR_TOKEN" "").Trim()
 if (-not $token -and (Test-Path -LiteralPath $tokenPath -PathType Leaf)) {

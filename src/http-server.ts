@@ -229,7 +229,10 @@ export function createHttpServer(
       const model = models.find((entry) => entry.id.toLowerCase() === normalized);
       if (!model) {
         throw new ModelNotFoundError(
-          new UnsupportedModelError(requestedId, models.map((entry) => entry.id)).message,
+          new UnsupportedModelError(
+            formatFieldName(requestedId),
+            models.map((entry) => entry.id),
+          ).message,
         );
       }
       sendJson(response, 200, toModelResponse(model));
@@ -267,21 +270,20 @@ export function createHttpServer(
         signal: abortController.signal,
         ...(responseFormat !== undefined ? { responseFormat } : {}),
       });
-      setAdvisoryParametersHeader(response, advisoryParameters);
-      setReasoningHeaders(response, prepared);
-      setImageHeaders(response, prepared);
       if (body.stream === true) {
         await streamChatCompletion(
           response,
           config,
           generations,
           prepared,
+          advisoryParameters,
           body,
           extraSecrets,
           abortController,
         );
       } else {
         const result = await generations.generate(prepared, { signal: abortController.signal });
+        setBridgeResponseHeaders(response, advisoryParameters, prepared);
         sendChatCompletion(
           response,
           result.content,
@@ -309,15 +311,13 @@ export function createHttpServer(
           ...(responseFormat !== undefined ? { responseFormat } : {}),
         },
       );
-      setAdvisoryParametersHeader(response, advisoryParameters);
-      setReasoningHeaders(response, prepared);
-      setImageHeaders(response, prepared);
       if (body.stream === true) {
         await streamResponse(
           response,
           config,
           generations,
           prepared,
+          advisoryParameters,
           body,
           extraSecrets,
           abortController,
@@ -325,6 +325,7 @@ export function createHttpServer(
       } else {
         const result = await generations.generate(prepared, { signal: abortController.signal });
         const ids = responseIds();
+        setBridgeResponseHeaders(response, advisoryParameters, prepared);
         sendJson(
           response,
           200,
@@ -429,6 +430,10 @@ async function readJson<T>(
     }
   }
 
+  if (request.aborted || (request.destroyed && !request.complete)) {
+    throw new GenerationCancelledError('Request body was aborted');
+  }
+
   const bodyTimeoutMs = Math.min(timeoutMs, 30_000);
   const rawBody = await new Promise<Buffer>((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -441,6 +446,7 @@ async function readJson<T>(
       request.off('end', onEnd);
       request.off('error', onError);
       request.off('aborted', onAborted);
+      request.off('close', onClose);
     };
 
     const fail = (error: Error) => {
@@ -479,12 +485,18 @@ async function readJson<T>(
     };
 
     const onError = (error: Error) => fail(error);
-    const onAborted = () => fail(new InputError('Request body was aborted'));
+    const onAborted = () => fail(new GenerationCancelledError('Request body was aborted'));
+    const onClose = () => {
+      if (!request.complete) {
+        fail(new GenerationCancelledError('Request body was aborted'));
+      }
+    };
 
     request.on('data', onData);
     request.once('end', onEnd);
     request.once('error', onError);
     request.once('aborted', onAborted);
+    request.once('close', onClose);
   });
 
   try {
@@ -652,7 +664,10 @@ function validateResponsesRequest(body: JsonObject): ValidatedRequestMetadata {
       throw new InputError('text must be an object or null');
     }
     const textObj = text as JsonObject;
-    assertOnlyFields(textObj, ['format'], 'text');
+    assertOnlyFields(textObj, ['format', 'verbosity'], 'text');
+    if (textObj.verbosity !== undefined && textObj.verbosity !== null) {
+      throw new InputError('text.verbosity is not supported');
+    }
     responseFormat = parseTextFormat(textObj.format);
   }
   return {
@@ -971,6 +986,16 @@ function setImageHeaders(response: ServerResponse, prepared: PreparedGeneration)
   }
 }
 
+function setBridgeResponseHeaders(
+  response: ServerResponse,
+  advisoryParameters: string[],
+  prepared: PreparedGeneration,
+): void {
+  setAdvisoryParametersHeader(response, advisoryParameters);
+  setReasoningHeaders(response, prepared);
+  setImageHeaders(response, prepared);
+}
+
 function sendChatCompletion(
   response: ServerResponse,
   content: string,
@@ -1006,6 +1031,7 @@ async function streamChatCompletion(
   config: AppConfig,
   generations: GenerationService,
   prepared: PreparedGeneration,
+  advisoryParameters: string[],
   requestBody: JsonObject,
   extraSecrets: readonly string[],
   abortController: AbortController,
@@ -1020,6 +1046,7 @@ async function streamChatCompletion(
     const result = await generations.generate(prepared, {
       signal: abortController.signal,
       onReady: async () => {
+        setBridgeResponseHeaders(response, advisoryParameters, prepared);
         startSse(response);
         await writeChatChunkAsync(
           response,
@@ -1172,6 +1199,7 @@ async function streamResponse(
   config: AppConfig,
   generations: GenerationService,
   prepared: PreparedGeneration,
+  advisoryParameters: string[],
   requestBody: JsonObject,
   extraSecrets: readonly string[],
   abortController: AbortController,
@@ -1202,6 +1230,7 @@ async function streamResponse(
     const result = await generations.generate(prepared, {
       signal: abortController.signal,
       onReady: async () => {
+        setBridgeResponseHeaders(response, advisoryParameters, prepared);
         startSse(response);
         await eventAsync('response.created', {
           response: createResponseObject(
@@ -1842,7 +1871,7 @@ function sendError(
     status = 408;
     type = 'codex_bridge_error';
     code = 'request_timeout';
-    scheduleConnectionTeardown(request, response, extraHeaders);
+    scheduleConnectionTeardown(request, response, extraHeaders, false);
   } else if (error instanceof ImageInputError) {
     status = error.statusCode;
     type = error.statusCode >= 500 ? 'codex_bridge_error' : 'invalid_request_error';
@@ -1923,12 +1952,37 @@ function scheduleConnectionTeardown(
   request: IncomingMessage | undefined,
   response: ServerResponse,
   extraHeaders: Record<string, string>,
+  drainBody = true,
 ): void {
+  extraHeaders.Connection = 'close';
   if (!request || request.complete) {
-    extraHeaders.Connection = 'close';
     return;
   }
-  request.resume();
+  if (drainBody && !request.complete) {
+    request.resume();
+    const socket = request.socket;
+    if (socket && !socket.destroyed && typeof socket.destroySoon === 'function') {
+      // Prevent Node's resOnFinish -> socket.destroySoon() from destroying the socket
+      // immediately while unread request bytes are still draining (which triggers TCP RST
+      // on Windows and drops the 413 response before the client reads it).
+      const originalDestroySoon = socket.destroySoon;
+      let restored = false;
+      const restoreDestroySoon = () => {
+        if (restored) {
+          return;
+        }
+        restored = true;
+        socket.destroySoon = originalDestroySoon;
+      };
+      response.once('close', restoreDestroySoon);
+      socket.destroySoon = () => {
+        restoreDestroySoon();
+        if (!socket.destroyed && !socket.writableEnded) {
+          socket.end();
+        }
+      };
+    }
+  }
   response.once('finish', () => {
     const socket = request.socket;
     if (!socket || socket.destroyed) {
@@ -1940,10 +1994,12 @@ function scheduleConnectionTeardown(
       }
     }, 50);
     closeTimer.unref();
-    const stopTimer = () => clearTimeout(closeTimer);
-    socket.once('close', stopTimer);
+    socket.once('close', () => clearTimeout(closeTimer));
+    if (request.complete || !drainBody) {
+      socket.end();
+      return;
+    }
     request.once('end', () => {
-      stopTimer();
       if (!socket.destroyed) {
         socket.end();
       }

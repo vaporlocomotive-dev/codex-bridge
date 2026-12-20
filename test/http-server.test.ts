@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import {
+  CodexAppServerClient,
   CodexAuthenticationError,
   CodexCancelledError,
   CodexContextLengthError,
@@ -2103,12 +2104,404 @@ test('classifies typed Codex and ImageInput errors and returns 404 model_not_fou
   runner.customRunTextError = null;
 });
 
+test('joins multiple final_answer items consistently across Chat and Responses sync and SSE', async (context) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-multi-final-'));
+  const config = testConfig(directory);
+  const client = new CodexAppServerClient(config, () => undefined);
+  const solModel = HTTP_MODELS[0]!;
+  client.listModels = async () => [structuredClone(solModel)];
+  client.resolveModel = async () => structuredClone(solModel);
+
+  let threadCounter = 0;
+  const harness = client as unknown as {
+    request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown>;
+    handleNotification(method: string, params: Record<string, unknown>): void;
+  };
+  harness.request = async (method, params) => {
+    if (method === 'thread/start') {
+      threadCounter += 1;
+      return { thread: { id: 'thread-mf-' + threadCounter }, instructionSources: [] };
+    }
+    if (method === 'turn/start') {
+      const threadId = String(params.threadId);
+      const turnId = 'turn-mf-' + threadCounter;
+      queueMicrotask(() => {
+        harness.handleNotification('item/started', {
+          threadId,
+          turnId,
+          item: { type: 'agentMessage', id: 'f1', phase: 'final_answer' },
+        });
+        harness.handleNotification('item/agentMessage/delta', {
+          threadId,
+          turnId,
+          itemId: 'f1',
+          delta: 'Hello ',
+        });
+        harness.handleNotification('item/completed', {
+          threadId,
+          turnId,
+          item: { type: 'agentMessage', id: 'f1', phase: 'final_answer', text: 'Hello ' },
+        });
+        harness.handleNotification('item/started', {
+          threadId,
+          turnId,
+          item: { type: 'agentMessage', id: 'f2', phase: 'final_answer' },
+        });
+        harness.handleNotification('item/agentMessage/delta', {
+          threadId,
+          turnId,
+          itemId: 'f2',
+          delta: 'world',
+        });
+        harness.handleNotification('item/completed', {
+          threadId,
+          turnId,
+          item: { type: 'agentMessage', id: 'f2', phase: 'final_answer', text: 'world' },
+        });
+        harness.handleNotification('turn/completed', {
+          threadId,
+          turn: {
+            id: turnId,
+            status: 'completed',
+            items: [
+              { type: 'agentMessage', id: 'f1', phase: 'final_answer', text: 'Hello ' },
+              { type: 'agentMessage', id: 'f2', phase: 'final_answer', text: 'world' },
+            ],
+          },
+        });
+      });
+      return { turn: { id: turnId } };
+    }
+    return {};
+  };
+
+  const cache = new TranslationCache(config.cacheFile, 100);
+  await cache.initialize();
+  const translations = new TranslationService(config, client, cache);
+  const generations = new GenerationService(config, client, new SafeImageInputResolver());
+  const server = createHttpServer(
+    config,
+    'local-secret',
+    { async getStatus() { return { ready: true, authMode: 'chatgpt', planType: 'test' }; } },
+    translations,
+    generations,
+  );
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  context.after(async () => {
+    if (server.listening) {
+      await new Promise<void>((resolve) => {
+        server.closeAllConnections?.();
+        server.close(() => resolve());
+      });
+    }
+    await rm(directory, { recursive: true, force: true });
+  });
+  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+
+  const chatSync = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({ model: 'gpt-5.6-sol', messages: [{ role: 'user', content: 'Hi' }] }),
+  });
+  assert.equal(chatSync.status, 200);
+  const chatSyncJson = (await chatSync.json()) as {
+    choices: Array<{ message: { content: string } }>;
+  };
+  assert.equal(chatSyncJson.choices[0]?.message.content, 'Hello world');
+
+  const chatSse = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      stream: true,
+      model: 'gpt-5.6-sol',
+      messages: [{ role: 'user', content: 'Hi' }],
+    }),
+  });
+  assert.equal(chatSse.status, 200);
+  const chatFrames = parseDataFrames(await chatSse.text());
+  assert.equal(chatFrames.at(-1), '[DONE]');
+  const chatChunks = chatFrames.slice(0, -1).map((frame) => JSON.parse(frame));
+  assert.equal(
+    chatChunks.slice(1, -1).map((chunk) => chunk.choices[0].delta.content ?? '').join(''),
+    'Hello world',
+  );
+  assert.equal(chatChunks.at(-1).choices[0].finish_reason, 'stop');
+
+  const respSync = await authorizedFetch(base + '/v1/responses', {
+    method: 'POST',
+    body: JSON.stringify({ model: 'gpt-5.6-sol', input: 'Hi' }),
+  });
+  assert.equal(respSync.status, 200);
+  const respSyncJson = (await respSync.json()) as { output_text: string };
+  assert.equal(respSyncJson.output_text, 'Hello world');
+
+  const respSse = await authorizedFetch(base + '/v1/responses', {
+    method: 'POST',
+    body: JSON.stringify({ stream: true, model: 'gpt-5.6-sol', input: 'Hi' }),
+  });
+  assert.equal(respSse.status, 200);
+  const respEvents = parseTypedEvents(await respSse.text());
+  assert.equal(respEvents.at(-1)?.type, 'response.completed');
+  assert.equal(respEvents.at(-1)?.data.response.output_text, 'Hello world');
+  assert.equal(
+    respEvents
+      .filter((entry) => entry.type === 'response.output_text.delta')
+      .map((entry) => entry.data.delta)
+      .join(''),
+    'Hello world',
+  );
+});
+
+test('returns Connection: close on 413 and 408 without draining stalled 408 bodies', async (context) => {
+  const { port, server } = await startFixture(context, {
+    bodyLimitBytes: 128,
+    requestTimeoutMs: 60,
+  });
+
+  const oversized = await rawHttpRequest(port, {
+    method: 'POST',
+    path: '/v1/chat/completions',
+    headers: {
+      host: '127.0.0.1:' + port,
+      authorization: 'Bearer local-secret',
+      'content-type': 'application/json',
+      'transfer-encoding': 'chunked',
+    },
+    chunks: Array.from({ length: 10 }, () => Buffer.from('a'.repeat(32))),
+  });
+  assert.equal(oversized.status, 413);
+  assert.equal(oversized.headers.connection, 'close');
+
+  let resumeCallsAfterReadStart = 0;
+  server.once('request', (req) => {
+    const originalResume = req.resume.bind(req);
+    req.resume = () => {
+      resumeCallsAfterReadStart += 1;
+      return originalResume();
+    };
+  });
+
+  const timedOut = await new Promise<{
+    status: number;
+    headers: http.IncomingHttpHeaders;
+    body: string;
+  }>((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: {
+          host: '127.0.0.1:' + port,
+          authorization: 'Bearer local-secret',
+          'content-type': 'application/json',
+          'transfer-encoding': 'chunked',
+        },
+        timeout: 5_000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () =>
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString('utf8'),
+          }),
+        );
+      },
+    );
+    req.on('error', () => undefined);
+    req.on('timeout', () => {
+      req.destroy();
+      reject(new Error('Client timed out waiting for 408'));
+    });
+    req.write('{');
+  });
+
+  assert.equal(timedOut.status, 408);
+  assert.equal(timedOut.headers.connection, 'close');
+  assert.equal(
+    (JSON.parse(timedOut.body) as { error: { code: string } }).error.code,
+    'request_timeout',
+  );
+  assert.equal(resumeCallsAfterReadStart, 0);
+});
+
+test('releases activeBodyReads immediately when clients close prematurely mid-body', async (context) => {
+  const { base, port } = await startFixture(context, {
+    maxConcurrentGenerations: 2,
+    requestTimeoutMs: 10_000,
+  });
+
+  const openRequests: http.ClientRequest[] = [];
+  const opened: Promise<void>[] = [];
+  for (let index = 0; index < 4; index += 1) {
+    opened.push(
+      new Promise<void>((resolve) => {
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/v1/chat/completions',
+          headers: {
+            host: '127.0.0.1:' + port,
+            authorization: 'Bearer local-secret',
+            'content-type': 'application/json',
+            'transfer-encoding': 'chunked',
+          },
+        });
+        req.on('error', () => undefined);
+        req.write('{', () => resolve());
+        openRequests.push(req);
+      }),
+    );
+  }
+  await Promise.all(opened);
+  await new Promise<void>((resolve) => setTimeout(resolve, 25));
+
+  const saturated = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({ messages: [{ role: 'user', content: 'Busy' }] }),
+  });
+  assert.equal(saturated.status, 429);
+
+  for (const req of openRequests) {
+    req.destroy();
+  }
+
+  const start = performance.now();
+  let recovered: Response | undefined;
+  for (let attempt = 0; attempt < 25; attempt += 1) {
+    const res = await authorizedFetch(base + '/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'Recovered' }] }),
+    });
+    if (res.status === 200) {
+      recovered = res;
+      break;
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+  }
+  const elapsed = performance.now() - start;
+  assert.ok(recovered, 'Expected activeBodyReads to recover immediately after premature close');
+  assert.ok(elapsed < 1_000, 'Expected fast recovery without body timeout hang, took ' + elapsed + 'ms');
+});
+
+test('accepts Responses text.verbosity=null and rejects non-null text.verbosity', async (context) => {
+  const { base } = await startFixture(context);
+
+  const nullVerbosity = await authorizedFetch(base + '/v1/responses', {
+    method: 'POST',
+    body: JSON.stringify({
+      input: 'Hello',
+      text: { format: { type: 'text' }, verbosity: null },
+    }),
+  });
+  assert.equal(nullVerbosity.status, 200);
+
+  const highVerbosity = await authorizedFetch(base + '/v1/responses', {
+    method: 'POST',
+    body: JSON.stringify({
+      input: 'Hello',
+      text: { format: { type: 'text' }, verbosity: 'high' },
+    }),
+  });
+  assert.equal(highVerbosity.status, 400);
+  const errorJson = (await highVerbosity.json()) as {
+    error: { message: string; code: string; type: string };
+  };
+  assert.equal(errorJson.error.type, 'invalid_request_error');
+  assert.equal(errorJson.error.code, 'invalid_request_error');
+  assert.match(errorJson.error.message, /text\.verbosity is not supported/i);
+});
+
+test('truncates oversized model IDs in GET /v1/models/{id} 404 errors', async (context) => {
+  const { base } = await startFixture(context);
+  const hugeId = 'x'.repeat(2_000);
+  const res = await authorizedFetch(base + '/v1/models/' + hugeId);
+  assert.equal(res.status, 404);
+  const json = (await res.json()) as {
+    error: { message: string; type: string; param: null; code: string };
+  };
+  assert.equal(json.error.type, 'invalid_request_error');
+  assert.equal(json.error.param, null);
+  assert.equal(json.error.code, 'model_not_found');
+  assert.ok(json.error.message.includes('x'.repeat(61) + '...'));
+  assert.ok(json.error.message.length < 300);
+});
+
+test('omits X-Codex-Bridge-* headers on pre-SSE 429 and 503 error responses', async (context) => {
+  const { base, runner } = await startFixture(context);
+
+  const errorCases = [
+    { error: new GenerationQueueFullError(), expectedStatus: 429 },
+    { error: new CodexAuthenticationError('Not logged in'), expectedStatus: 503 },
+  ];
+
+  for (const { error, expectedStatus } of errorCases) {
+    runner.customRunTextError = error;
+    for (const stream of [false, true]) {
+      const chatRes = await authorizedFetch(base + '/v1/chat/completions', {
+        method: 'POST',
+        body: JSON.stringify({
+          stream,
+          model: 'gpt-5.6-sol',
+          max_tokens: 128,
+          temperature: 0.5,
+          thinking: { type: 'disabled' },
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: 'CUSTOM_PRE_READY_ERROR' },
+                { type: 'image_url', image_url: { url: TINY_PNG_DATA_URL, detail: 'low' } },
+              ],
+            },
+          ],
+        }),
+      });
+      assert.equal(chatRes.status, expectedStatus);
+      assert.equal(chatRes.headers.get('x-codex-bridge-advisory-parameters'), null);
+      assert.equal(chatRes.headers.get('x-codex-bridge-reasoning-effort'), null);
+      assert.equal(chatRes.headers.get('x-codex-bridge-reasoning-fallback'), null);
+      assert.equal(chatRes.headers.get('x-codex-bridge-image-detail-fallback'), null);
+
+      const respRes = await authorizedFetch(base + '/v1/responses', {
+        method: 'POST',
+        body: JSON.stringify({
+          stream,
+          model: 'gpt-5.6-sol',
+          max_output_tokens: 128,
+          reasoning: { effort: 'high' },
+          input: [
+            {
+              role: 'user',
+              content: [
+                { type: 'input_text', text: 'CUSTOM_PRE_READY_ERROR' },
+                { type: 'input_image', image_url: TINY_PNG_DATA_URL, detail: 'low' },
+              ],
+            },
+          ],
+        }),
+      });
+      assert.equal(respRes.status, expectedStatus);
+      assert.equal(respRes.headers.get('x-codex-bridge-advisory-parameters'), null);
+      assert.equal(respRes.headers.get('x-codex-bridge-reasoning-effort'), null);
+      assert.equal(respRes.headers.get('x-codex-bridge-reasoning-fallback'), null);
+      assert.equal(respRes.headers.get('x-codex-bridge-image-detail-fallback'), null);
+    }
+  }
+  runner.customRunTextError = null;
+});
+
 async function startFixture(
   context: TestContext,
   options: {
     localToken?: string | null;
     bodyLimitBytes?: number;
     maxConcurrentGenerations?: number;
+    requestTimeoutMs?: number;
     imageResolver?: ImageInputResolver;
     status?: {
       getStatus(): Promise<{
@@ -2132,6 +2525,9 @@ async function startFixture(
   }
   if (options.maxConcurrentGenerations !== undefined) {
     config.maxConcurrentGenerations = options.maxConcurrentGenerations;
+  }
+  if (options.requestTimeoutMs !== undefined) {
+    config.requestTimeoutMs = options.requestTimeoutMs;
   }
   const cache = new TranslationCache(config.cacheFile, 100);
   await cache.initialize();

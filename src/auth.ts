@@ -89,7 +89,7 @@ export function tokenMatches(expected: string | null, authorization: string | un
 
 async function readValidatedTokenFile(tokenFile: string): Promise<string> {
   const token = (await readFile(tokenFile, 'utf8')).trim();
-  if (token.length < MIN_TOKEN_LENGTH) {
+  if (token.length < MIN_TOKEN_LENGTH || /[\u0000-\u001F\u007F]/.test(token)) {
     throw new Error('Local token file is invalid: ' + tokenFile);
   }
   return token;

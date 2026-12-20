@@ -121,7 +121,13 @@ interface InspectedImage {
   width: number;
 }
 
-type TransportFailureKind = 'aborted' | 'connect' | 'network' | 'timeout' | 'too_large';
+type TransportFailureKind =
+  | 'aborted'
+  | 'connect'
+  | 'connect_timeout'
+  | 'network'
+  | 'timeout'
+  | 'too_large';
 
 class TransportFailure extends Error {
   constructor(readonly kind: TransportFailureKind) {
@@ -436,7 +442,15 @@ export class SafeImageInputResolver implements ImageInputResolver {
       if (!address) {
         continue;
       }
+      const now = Date.now();
+      const remaining = deadline - now;
+      if (remaining <= 0) {
+        throw timeoutError(field);
+      }
       const hasNext = index < addresses.length - 1;
+      const attemptTimeout = hasNext
+        ? Math.min(remaining, Math.max(2_000, Math.floor(remaining / 2)))
+        : remaining;
       try {
         return await this.runTimed(
           (operationSignal, timeoutMs) =>
@@ -448,14 +462,24 @@ export class SafeImageInputResolver implements ImageInputResolver {
               timeoutMs,
               url: new URL(currentUrl.href),
             }),
-          deadline,
+          now + attemptTimeout,
           field,
           signal,
           hasNext,
         );
       } catch (error) {
-        if (hasNext && error instanceof TransportFailure && error.kind === 'connect') {
+        if (
+          hasNext &&
+          error instanceof TransportFailure &&
+          (error.kind === 'connect' || error.kind === 'connect_timeout')
+        ) {
+          if (error.kind === 'connect_timeout' && Date.now() >= deadline) {
+            throw timeoutError(field);
+          }
           continue;
+        }
+        if (error instanceof TransportFailure && error.kind === 'connect_timeout') {
+          throw timeoutError(field);
         }
         throw error;
       }
@@ -538,6 +562,15 @@ export class SafeImageInputResolver implements ImageInputResolver {
       controller.abort();
     };
     externalSignal?.addEventListener('abort', abort, { once: true });
+
+    let operationPromise: Promise<T>;
+    try {
+      operationPromise = Promise.resolve(operation(controller.signal, remaining));
+    } catch (error) {
+      operationPromise = Promise.reject(error);
+    }
+    void operationPromise.catch(() => undefined);
+
     const timer = setTimeout(() => {
       timedOut = true;
       rejectCancellation(timeoutError(field));
@@ -546,20 +579,30 @@ export class SafeImageInputResolver implements ImageInputResolver {
     timer.unref?.();
 
     try {
-      const operationPromise = Promise.resolve().then(() => operation(controller.signal, remaining));
-      void operationPromise.catch(() => undefined);
       return await Promise.race([operationPromise, cancellation]);
     } catch (error) {
       if (externalSignal?.aborted) {
         throw abortedError(field);
       }
-      if (timedOut || (error instanceof TransportFailure && error.kind === 'timeout')) {
+      if (timedOut) {
+        if (allowConnectFailover) {
+          throw new TransportFailure('connect_timeout');
+        }
         throw timeoutError(field);
       }
       if (error instanceof ImageInputError) {
         throw error;
       }
       if (error instanceof TransportFailure) {
+        if (error.kind === 'timeout') {
+          throw timeoutError(field);
+        }
+        if (error.kind === 'connect_timeout') {
+          if (allowConnectFailover) {
+            throw error;
+          }
+          throw timeoutError(field);
+        }
         if (error.kind === 'too_large') {
           throw tooLargeError(field);
         }
@@ -806,7 +849,7 @@ async function defaultRequest(options: ImageTransportRequest): Promise<ImageTran
     options.signal.addEventListener('abort', abort, { once: true });
     request.setTimeout(options.timeoutMs, () => {
       request.destroy();
-      finish(new TransportFailure('timeout'));
+      finish(new TransportFailure(receivedResponse ? 'timeout' : 'connect_timeout'));
     });
     request.once('error', () => finish(new TransportFailure(receivedResponse ? 'network' : 'connect')));
     if (options.signal.aborted) {

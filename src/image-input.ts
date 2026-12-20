@@ -820,7 +820,7 @@ async function defaultRequest(options: ImageTransportRequest): Promise<ImageTran
 function copyHeaders(
   rawHeaders: readonly string[],
 ): Record<string, string | string[] | undefined> {
-  const copied: Record<string, string | string[] | undefined> = {};
+  const copied = Object.create(null) as Record<string, string | string[] | undefined>;
   for (let index = 0; index + 1 < rawHeaders.length; index += 2) {
     const name = rawHeaders[index]?.toLowerCase();
     const value = rawHeaders[index + 1];

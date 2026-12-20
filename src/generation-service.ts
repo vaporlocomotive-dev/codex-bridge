@@ -854,6 +854,9 @@ function normalizeRequestedModel(value: unknown): string | undefined {
   if (typeof value !== 'string') {
     throw new InputError('model must be a string');
   }
+  if (value.length > 256) {
+    throw new InputError('model must be at most 256 characters');
+  }
   const model = value.trim();
   if (!model) {
     throw new InputError('model must not be empty');
@@ -869,7 +872,8 @@ function assertOnlyFields(
   const allowed = new Set(allowedFields);
   const unsupported = Object.keys(value).find((key) => !allowed.has(key));
   if (unsupported) {
-    throw new InputError(field + '.' + unsupported + ' is not supported');
+    const label = unsupported.length > 64 ? unsupported.slice(0, 61) + '...' : unsupported;
+    throw new InputError(field + '.' + label + ' is not supported');
   }
 }
 

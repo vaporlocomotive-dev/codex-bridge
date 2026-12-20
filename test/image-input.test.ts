@@ -1033,6 +1033,53 @@ test('enforces default transport pinning, SNI servername, and ignores proxy env 
     (https as unknown as { request: typeof https.request }).request = origHttpsRequest;
   }
 
+  // Prototype-colliding remote response header names must not mutate or collide on headers map.
+  const origForProtoTest = https.request;
+  (https as unknown as { request: typeof https.request }).request = ((
+    _url: URL | string,
+    _opts: https.RequestOptions,
+    callback: (res: http.IncomingMessage) => void,
+  ) => {
+    const fakeReq = new EventEmitter() as http.ClientRequest;
+    fakeReq.setTimeout = (() => fakeReq) as unknown as http.ClientRequest['setTimeout'];
+    fakeReq.destroy = (() => fakeReq) as unknown as http.ClientRequest['destroy'];
+    fakeReq.end = (() => {
+      queueMicrotask(() => {
+        const fakeRes = new EventEmitter() as http.IncomingMessage;
+        fakeRes.statusCode = 200;
+        fakeRes.complete = true;
+        fakeRes.rawHeaders = [
+          '__proto__', 'polluted',
+          '__proto__', 'polluted-2',
+          'constructor', 'override',
+          'toString', 'override',
+          'Content-Type', 'image/png',
+          'Content-Length', String(body.length),
+        ];
+        fakeRes.destroy = (() => fakeRes) as unknown as http.IncomingMessage['destroy'];
+        callback(fakeRes);
+        fakeRes.emit('data', body);
+        fakeRes.emit('end');
+      });
+      return fakeReq;
+    }) as unknown as http.ClientRequest['end'];
+    return fakeReq;
+  }) as unknown as typeof https.request;
+  try {
+    const resolver = new SafeImageInputResolver(
+      { timeoutMs: 2_000 },
+      { lookup: async () => [PUBLIC_ADDRESS] },
+    );
+    const resolved = await resolver.resolve('https://images.example.test/proto.png', {
+      field: FIELD,
+      maxBytes: 100_000,
+    });
+    assert.equal(resolved.dataUrl, dataUrl('image/png', body));
+    assert.equal(({} as Record<string, unknown>).polluted, undefined);
+  } finally {
+    (https as unknown as { request: typeof https.request }).request = origForProtoTest;
+  }
+
   // Real Node.js child process proof that NODE_USE_ENV_PROXY=1 + HTTP_PROXY/HTTPS_PROXY
   // cannot bypass agent: false + pinnedLookup.
   let proxyHits = 0;

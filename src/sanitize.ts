@@ -22,7 +22,7 @@ const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
 const API_KEY_PATTERN =
   /\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b/g;
-const STACK_FRAME_PATTERN = /\r?\n\s+at\s+[\s\S]*$/;
+const STACK_FRAME_PATTERN = /\r?\n[ \t]+at[ \t]+[\s\S]*$/;
 const WINDOWS_DRIVE_PATH_PATTERN = /(^|[^A-Za-z0-9_])([A-Za-z]:[\\/][^\s"'`,;)}\]]+)/g;
 const UNC_PATH_PATTERN = /(^|[^\\])\\\\[^\s\\"'`,;)}\]][^\s"'`,;)}\]]*/g;
 const POSIX_SENSITIVE_PATH_PATTERN =

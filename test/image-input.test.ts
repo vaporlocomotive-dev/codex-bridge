@@ -502,6 +502,67 @@ test('rejects oversized dimensions and animated PNG, WebP, and GIF inputs', asyn
   }
 });
 
+test('rejects high-bit-set magic bytes and chunk types without ASCII bit-7 masking', async () => {
+  const resolver = new SafeImageInputResolver();
+
+  const spoofedGif = Buffer.from(gif());
+  spoofedGif[0] = (spoofedGif[0] ?? 0) | 0x80; // 'G' (0x47) -> 0xC7
+
+  const spoofedWebpMagic = Buffer.from(webp(2, 2));
+  spoofedWebpMagic[0] = (spoofedWebpMagic[0] ?? 0) | 0x80; // 'R' (0x52) -> 0xD2
+
+  const spoofedWebpSignature = Buffer.from(webp(2, 2));
+  spoofedWebpSignature[8] = (spoofedWebpSignature[8] ?? 0) | 0x80; // 'W' (0x57) -> 0xD7
+
+  const spoofedWebpChunk = Buffer.from(webp(2, 2));
+  spoofedWebpChunk[12] = (spoofedWebpChunk[12] ?? 0) | 0x80; // 'V' (0x56) -> 0xD6
+
+  const spoofedPngChunk = Buffer.from(png(1, 1));
+  // Flip bit 7 on IHDR chunk type byte and recompute valid CRC over the modified chunk.
+  spoofedPngChunk[12] = (spoofedPngChunk[12] ?? 0) | 0x80; // 'I' (0x49) -> 0xC9
+  spoofedPngChunk.writeUInt32BE(testCrc32(spoofedPngChunk, 12, 29), 29);
+
+  for (const [label, mime, bytes] of [
+    ['spoofed GIF magic', 'image/gif', spoofedGif],
+    ['spoofed WebP RIFF magic', 'image/webp', spoofedWebpMagic],
+    ['spoofed WebP WEBP magic', 'image/webp', spoofedWebpSignature],
+    ['spoofed WebP FourCC', 'image/webp', spoofedWebpChunk],
+    ['spoofed PNG chunk type', 'image/png', spoofedPngChunk],
+  ] as const) {
+    await assert.rejects(
+      resolver.resolve(dataUrl(mime, bytes), { field: FIELD, maxBytes: 100_000 }),
+      (error: unknown) =>
+        error instanceof ImageInputError &&
+        error.code === 'invalid_image' &&
+        error.statusCode === 400,
+      label,
+    );
+  }
+
+  // A custom GIF Application Extension whose 11-byte identifier has bit 7 set on byte 0
+  // is not "NETSCAPE2.0" and must not be falsely rejected as animated.
+  const stillGif = gif();
+  const imageStart = stillGif.indexOf(0x2c);
+  assert.ok(imageStart > 0);
+  const nonAsciiAppId = Buffer.from('NETSCAPE2.0', 'latin1');
+  nonAsciiAppId[0] = (nonAsciiAppId[0] ?? 0) | 0x80;
+  const customAppExt = Buffer.concat([
+    Buffer.from([0x21, 0xff, 11]),
+    nonAsciiAppId,
+    Buffer.from([0x01, 0x00, 0x00]),
+  ]);
+  const gifWithNonAsciiAppExt = Buffer.concat([
+    stillGif.subarray(0, imageStart),
+    customAppExt,
+    stillGif.subarray(imageStart),
+  ]);
+  const resolved = await resolver.resolve(dataUrl('image/gif', gifWithNonAsciiAppExt), {
+    field: FIELD,
+    maxBytes: 100_000,
+  });
+  assert.equal(resolved.dataUrl, dataUrl('image/gif', gifWithNonAsciiAppExt));
+});
+
 test('classifies public and blocked IPv4 and IPv6 address ranges', () => {
   for (const address of [
     '0.0.0.0',

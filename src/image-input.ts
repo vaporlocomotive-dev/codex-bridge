@@ -853,14 +853,14 @@ async function inspectImage(
       inspected = inspectJpeg(bytes, field, statusCode);
     } else if (
       bytes.length >= 6 &&
-      (bytes.subarray(0, 6).toString('ascii') === 'GIF87a' ||
-        bytes.subarray(0, 6).toString('ascii') === 'GIF89a')
+      (bytes.subarray(0, 6).toString('latin1') === 'GIF87a' ||
+        bytes.subarray(0, 6).toString('latin1') === 'GIF89a')
     ) {
       inspected = inspectGif(bytes, field, statusCode);
     } else if (
       bytes.length >= 12 &&
-      bytes.subarray(0, 4).toString('ascii') === 'RIFF' &&
-      bytes.subarray(8, 12).toString('ascii') === 'WEBP'
+      bytes.subarray(0, 4).toString('latin1') === 'RIFF' &&
+      bytes.subarray(8, 12).toString('latin1') === 'WEBP'
     ) {
       inspected = inspectWebp(bytes, field, statusCode);
     } else {
@@ -923,7 +923,7 @@ async function inspectPng(
     if (dataEnd + 4 > bytes.length) {
       throw invalidImageError(field, statusCode);
     }
-    const type = bytes.subarray(typeStart, dataStart).toString('ascii');
+    const type = bytes.subarray(typeStart, dataStart).toString('latin1');
     validatePngChunkType(type, field, statusCode);
     const expectedCrc = bytes.readUInt32BE(dataEnd);
     if (crc32(bytes, typeStart, dataEnd) !== expectedCrc) {
@@ -1558,7 +1558,7 @@ function inspectGif(bytes: Buffer, field: string, statusCode: 400 | 502): Inspec
       if (blockLength !== 11 || offset + blockLength > bytes.length) {
         throw invalidImageError(field, statusCode);
       }
-      const identifier = bytes.subarray(offset, offset + blockLength).toString('ascii');
+      const identifier = bytes.subarray(offset, offset + blockLength).toString('latin1');
       if (identifier === 'NETSCAPE2.0' || identifier === 'ANIMEXTS1.0') {
         throw animatedImageError(field, statusCode);
       }
@@ -1585,7 +1585,7 @@ function inspectWebp(bytes: Buffer, field: string, statusCode: 400 | 502): Inspe
   let imageChunks = 0;
 
   while (offset + 8 <= bytes.length) {
-    const type = bytes.subarray(offset, offset + 4).toString('ascii');
+    const type = bytes.subarray(offset, offset + 4).toString('latin1');
     const length = bytes.readUInt32LE(offset + 4);
     const dataStart = offset + 8;
     const dataEnd = dataStart + length;

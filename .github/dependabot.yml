@@ -20,6 +20,11 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      # Keep @types/node aligned with engines.node (>=24) and CI node-version 24
+      - dependency-name: "@types/node"
+        update-types:
+          - "version-update:semver-major"
 
   - package-ecosystem: "github-actions"
     directory: "/"

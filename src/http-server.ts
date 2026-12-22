@@ -128,25 +128,43 @@ export function createHttpServer(
 
   async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
     if (!isAllowedLoopbackHost(request.headers.host)) {
-      sendJson(response, 403, {
-        error: {
-          message: 'Forbidden Host header',
-          type: 'forbidden_error',
-          param: null,
-          code: 'forbidden_host',
+      const extraHeaders: Record<string, string> = {};
+      if (!request.complete) {
+        scheduleConnectionTeardown(request, response, extraHeaders, false);
+      }
+      sendJson(
+        response,
+        403,
+        {
+          error: {
+            message: 'Forbidden Host header',
+            type: 'forbidden_error',
+            param: null,
+            code: 'forbidden_host',
+          },
         },
-      });
+        extraHeaders,
+      );
       return;
     }
     if (request.headers.origin !== undefined && !isAllowedLoopbackOrigin(request.headers.origin)) {
-      sendJson(response, 403, {
-        error: {
-          message: 'Forbidden Origin header',
-          type: 'forbidden_error',
-          param: null,
-          code: 'forbidden_origin',
+      const extraHeaders: Record<string, string> = {};
+      if (!request.complete) {
+        scheduleConnectionTeardown(request, response, extraHeaders, false);
+      }
+      sendJson(
+        response,
+        403,
+        {
+          error: {
+            message: 'Forbidden Origin header',
+            type: 'forbidden_error',
+            param: null,
+            code: 'forbidden_origin',
+          },
         },
-      });
+        extraHeaders,
+      );
       return;
     }
     const secFetchSite = request.headers['sec-fetch-site'];
@@ -155,14 +173,23 @@ export function createHttpServer(
       typeof secFetchSite === 'string' &&
       secFetchSite.split(',').some((value) => value.trim().toLowerCase() === 'cross-site')
     ) {
-      sendJson(response, 403, {
-        error: {
-          message: 'Cross-site browser requests are forbidden',
-          type: 'forbidden_error',
-          param: null,
-          code: 'cross_site_forbidden',
+      const extraHeaders: Record<string, string> = {};
+      if (!request.complete) {
+        scheduleConnectionTeardown(request, response, extraHeaders, false);
+      }
+      sendJson(
+        response,
+        403,
+        {
+          error: {
+            message: 'Cross-site browser requests are forbidden',
+            type: 'forbidden_error',
+            param: null,
+            code: 'cross_site_forbidden',
+          },
         },
-      });
+        extraHeaders,
+      );
       return;
     }
 
@@ -197,6 +224,10 @@ export function createHttpServer(
     }
 
     if (!tokenMatches(localToken, request.headers.authorization)) {
+      const extraHeaders: Record<string, string> = { 'WWW-Authenticate': 'Bearer' };
+      if (!request.complete) {
+        scheduleConnectionTeardown(request, response, extraHeaders, false);
+      }
       sendJson(
         response,
         401,
@@ -208,7 +239,7 @@ export function createHttpServer(
             code: 'invalid_api_key',
           },
         },
-        { 'WWW-Authenticate': 'Bearer' },
+        extraHeaders,
       );
       return;
     }
@@ -363,7 +394,14 @@ export async function shutdownServer(
   const closed = new Promise<void>((resolve) => {
     server.close(() => resolve());
   });
-  await stopBackend();
+  let stopError: unknown;
+  let hasStopError = false;
+  try {
+    await stopBackend();
+  } catch (error) {
+    stopError = error;
+    hasStopError = true;
+  }
   const closeIdle = () => server.closeIdleConnections?.();
   closeIdle();
   setImmediate(closeIdle);
@@ -388,6 +426,9 @@ export async function shutdownServer(
     }
   }
   await closed;
+  if (hasStopError) {
+    throw stopError;
+  }
 }
 
 function validateJsonContentType(request: IncomingMessage): void {
@@ -650,6 +691,16 @@ function validateResponsesRequest(body: JsonObject): ValidatedRequestMetadata {
   }
   validateUser(body.user);
   validateMetadata(body.metadata);
+  if (body.stream_options !== undefined && body.stream_options !== null) {
+    throw new InputError('stream_options is not supported on Responses');
+  }
+  if (
+    body.include !== undefined &&
+    body.include !== null &&
+    (!Array.isArray(body.include) || body.include.length > 0)
+  ) {
+    throw new InputError('include is not supported');
+  }
   rejectPresent(body, [
     'previous_response_id',
     'conversation',
@@ -1735,22 +1786,41 @@ function streamErrorCode(error: unknown, message: string): string {
     return 'content_filter';
   }
   if (
-    error instanceof CodexRateLimitError ||
     error instanceof GenerationQueueFullError ||
     error instanceof TranslationQueueFullError ||
-    /queue is full/i.test(message)
+    error instanceof CodexRateLimitError
   ) {
     return 'rate_limit_exceeded';
   }
   if (
-    error instanceof CodexTurnTimeoutError ||
-    error instanceof CodexRequestTimeoutError ||
-    /timed out/i.test(message)
+    error instanceof CodexAuthenticationError ||
+    error instanceof ModelUnavailableError
   ) {
-    return 'timeout';
+    return 'service_unavailable';
   }
   if (error instanceof CodexUpstreamError) {
     return 'upstream_error';
+  }
+  if (
+    error instanceof CodexTurnTimeoutError ||
+    error instanceof CodexRequestTimeoutError
+  ) {
+    return 'timeout';
+  }
+  if (error instanceof CodexCancelledError || error instanceof GenerationCancelledError) {
+    return 'request_cancelled';
+  }
+  if (error instanceof CodexProtocolError) {
+    return 'protocol_error';
+  }
+  if (/timed out/i.test(message)) {
+    return 'timeout';
+  }
+  if (/not authenticated|login|unauthorized/i.test(message)) {
+    return 'service_unavailable';
+  }
+  if (/queue is full/i.test(message)) {
+    return 'rate_limit_exceeded';
   }
   return 'codex_bridge_error';
 }
@@ -1862,6 +1932,9 @@ function sendError(
     status = 415;
     type = 'invalid_request_error';
     code = 'unsupported_media_type';
+    if (request && !request.complete) {
+      scheduleConnectionTeardown(request, response, extraHeaders, false);
+    }
   } else if (error instanceof PayloadTooLargeError) {
     status = 413;
     type = 'invalid_request_error';
@@ -1900,6 +1973,14 @@ function sendError(
     status = 429;
     type = 'codex_bridge_error';
     code = 'rate_limit_exceeded';
+    if (
+      (error instanceof GenerationQueueFullError ||
+        error instanceof TranslationQueueFullError) &&
+      request &&
+      !request.complete
+    ) {
+      scheduleConnectionTeardown(request, response, extraHeaders, false);
+    }
   } else if (
     error instanceof CodexAuthenticationError ||
     error instanceof ModelUnavailableError
@@ -1913,8 +1994,7 @@ function sendError(
     code = 'upstream_error';
   } else if (
     error instanceof CodexTurnTimeoutError ||
-    error instanceof CodexRequestTimeoutError ||
-    /timed out/i.test(message)
+    error instanceof CodexRequestTimeoutError
   ) {
     status = 504;
     type = 'codex_bridge_error';
@@ -1927,6 +2007,10 @@ function sendError(
     status = 502;
     type = 'codex_bridge_error';
     code = 'protocol_error';
+  } else if (/timed out/i.test(message)) {
+    status = 504;
+    type = 'codex_bridge_error';
+    code = 'timeout';
   } else if (/not authenticated|login|unauthorized/i.test(message)) {
     status = 503;
     type = 'codex_bridge_error';
@@ -1958,30 +2042,30 @@ function scheduleConnectionTeardown(
   if (!request || request.complete) {
     return;
   }
-  if (drainBody && !request.complete) {
+  if (drainBody) {
     request.resume();
-    const socket = request.socket;
-    if (socket && !socket.destroyed && typeof socket.destroySoon === 'function') {
-      // Prevent Node's resOnFinish -> socket.destroySoon() from destroying the socket
-      // immediately while unread request bytes are still draining (which triggers TCP RST
-      // on Windows and drops the 413 response before the client reads it).
-      const originalDestroySoon = socket.destroySoon;
-      let restored = false;
-      const restoreDestroySoon = () => {
-        if (restored) {
-          return;
-        }
-        restored = true;
-        socket.destroySoon = originalDestroySoon;
-      };
-      response.once('close', restoreDestroySoon);
-      socket.destroySoon = () => {
-        restoreDestroySoon();
-        if (!socket.destroyed && !socket.writableEnded) {
-          socket.end();
-        }
-      };
-    }
+  }
+  const socket = request.socket;
+  if (socket && !socket.destroyed && typeof socket.destroySoon === 'function') {
+    // Prevent Node's resOnFinish -> socket.destroySoon() from destroying the socket
+    // immediately while unread request bytes remain (which triggers TCP RST on Windows
+    // and drops the error response before the client reads it).
+    const originalDestroySoon = socket.destroySoon;
+    let restored = false;
+    const restoreDestroySoon = () => {
+      if (restored) {
+        return;
+      }
+      restored = true;
+      socket.destroySoon = originalDestroySoon;
+    };
+    response.once('close', restoreDestroySoon);
+    socket.destroySoon = () => {
+      restoreDestroySoon();
+      if (!socket.destroyed && !socket.writableEnded) {
+        socket.end();
+      }
+    };
   }
   response.once('finish', () => {
     const socket = request.socket;

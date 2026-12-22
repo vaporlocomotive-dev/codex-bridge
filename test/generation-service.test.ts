@@ -436,6 +436,30 @@ test('rejects unsupported content, roles, response items, instructions, and mode
     { input: [{ type: 'function_call', role: 'user', content: 'No tools' }] },
     {
       input: [
+        { type: 'message', role: 'assistant', content: 'Calling', tool_calls: [{ id: '1' }] },
+        { type: 'message', role: 'user', content: 'Hi' },
+      ],
+    },
+    {
+      input: [
+        { type: 'message', role: 'assistant', content: 'Calling', function_call: { name: 'fn' } },
+        { type: 'message', role: 'user', content: 'Hi' },
+      ],
+    },
+    {
+      input: [
+        { type: 'message', role: 'assistant', content: 'Audio', audio: { id: 'a1' } },
+        { type: 'message', role: 'user', content: 'Hi' },
+      ],
+    },
+    {
+      input: [
+        { type: 'message', role: 'assistant', content: 'Sorry', refusal: 'policy' },
+        { type: 'message', role: 'user', content: 'Hi' },
+      ],
+    },
+    {
+      input: [
         {
           type: 'message',
           role: 'user',

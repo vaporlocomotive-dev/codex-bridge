@@ -9,11 +9,14 @@ import { GenerationService } from './generation-service.js';
 import { createHttpServer, shutdownServer } from './http-server.js';
 import { redactSensitiveText } from './sanitize.js';
 
+let loadedToken: string | null = null;
+
 async function main(): Promise<void> {
   const config = loadConfig();
   await mkdir(config.runtimeDirectory, { recursive: true });
 
   const localAuth = await loadLocalAuth(config.tokenFile, config.noAuth);
+  loadedToken = localAuth.token;
   const cache = new TranslationCache(
     config.cacheFile,
     config.cacheMaxEntries,
@@ -37,7 +40,8 @@ async function main(): Promise<void> {
     });
   });
 
-  console.log('Codex Bridge listening on http://' + config.host + ':' + config.port);
+  const displayHost = config.host.includes(':') ? '[' + config.host + ']' : config.host;
+  console.log('Codex Bridge listening on http://' + displayHost + ':' + config.port);
   if (localAuth.token === null) {
     console.log('Local bearer token check is disabled.');
   } else {
@@ -48,7 +52,20 @@ async function main(): Promise<void> {
     console.log('A new local bearer token was created for OpenAI-compatible clients.');
   }
 
+  let shuttingDown: Promise<void> | null = null;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) {
+      return shuttingDown;
+    }
+    console.log('Stopping after ' + signal);
+    shuttingDown = shutdownServer(server, () => client.stop());
+    return shuttingDown;
+  };
+
   void client.getStatus().then((status) => {
+    if (shuttingDown) {
+      return;
+    }
     if (status.ready) {
       console.log(
         'Codex ready (auth=' +
@@ -62,26 +79,40 @@ async function main(): Promise<void> {
     }
   });
 
-  let shuttingDown: Promise<void> | null = null;
-  const shutdown = (signal: string) => {
-    if (shuttingDown) {
-      return shuttingDown;
-    }
-    console.log('Stopping after ' + signal);
-    shuttingDown = shutdownServer(server, () => client.stop());
-    return shuttingDown;
-  };
-
   process.once('SIGINT', () => {
-    void shutdown('SIGINT').finally(() => process.exit(0));
+    void shutdown('SIGINT')
+      .catch((error) => {
+        const msg = error instanceof Error ? error.stack ?? error.message : String(error);
+        console.error(
+          redactSensitiveText(msg, loadedToken ? [loadedToken] : [], {
+            preserveNewlines: true,
+          }),
+        );
+        process.exitCode = 1;
+      })
+      .finally(() => process.exit(process.exitCode ?? 0));
   });
   process.once('SIGTERM', () => {
-    void shutdown('SIGTERM').finally(() => process.exit(0));
+    void shutdown('SIGTERM')
+      .catch((error) => {
+        const msg = error instanceof Error ? error.stack ?? error.message : String(error);
+        console.error(
+          redactSensitiveText(msg, loadedToken ? [loadedToken] : [], {
+            preserveNewlines: true,
+          }),
+        );
+        process.exitCode = 1;
+      })
+      .finally(() => process.exit(process.exitCode ?? 0));
   });
 }
 
 main().catch((error) => {
   const message = error instanceof Error ? error.stack ?? error.message : String(error);
-  console.error(redactSensitiveText(message, [], { preserveNewlines: true }));
+  console.error(
+    redactSensitiveText(message, loadedToken ? [loadedToken] : [], {
+      preserveNewlines: true,
+    }),
+  );
   process.exitCode = 1;
 });

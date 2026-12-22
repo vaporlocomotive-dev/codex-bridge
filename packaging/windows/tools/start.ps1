@@ -5,15 +5,25 @@ $configFile = Join-Path $root "config.ps1"
 if (Test-Path -LiteralPath $configFile -PathType Leaf) {
     . $configFile
 }
-if ([string]::IsNullOrWhiteSpace($env:CODEX_BRIDGE_HOME) -and [string]::IsNullOrWhiteSpace($env:CODEX_TRANSLATOR_HOME)) {
+$bridgeHomeEnv = $env:CODEX_BRIDGE_HOME
+$legacyHomeEnv = $env:CODEX_TRANSLATOR_HOME
+if (($null -ne $bridgeHomeEnv -and [string]::IsNullOrWhiteSpace($bridgeHomeEnv)) -or ($null -eq $bridgeHomeEnv -and [string]::IsNullOrWhiteSpace($legacyHomeEnv))) {
     $env:CODEX_BRIDGE_HOME = $root
 }
 
 function Get-EnvValue([string]$CurrentName, [string]$LegacyName, [string]$Fallback) {
     $current = [Environment]::GetEnvironmentVariable($CurrentName)
-    if (-not [string]::IsNullOrWhiteSpace($current)) { return $current }
+    if ($null -ne $current) {
+        $trimmed = $current.Trim()
+        if ($trimmed) { return $trimmed }
+        return $Fallback
+    }
     $legacy = [Environment]::GetEnvironmentVariable($LegacyName)
-    if (-not [string]::IsNullOrWhiteSpace($legacy)) { return $legacy }
+    if ($null -ne $legacy) {
+        $trimmed = $legacy.Trim()
+        if ($trimmed) { return $trimmed }
+        return $Fallback
+    }
     return $Fallback
 }
 

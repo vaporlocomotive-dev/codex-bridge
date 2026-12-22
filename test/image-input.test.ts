@@ -947,6 +947,156 @@ test('fails over on pre-response dual-stack timeout while preserving 504 timeout
   assert.ok((silentAttempts[0]?.timeoutMs ?? 0) <= 2_000);
 });
 
+test('times out a dual-stack response after headers without failing over', async () => {
+  const body = png(2, 2);
+  const origHttpsRequest = https.request;
+  const attemptedFamilies: number[] = [];
+
+  (https as unknown as { request: typeof https.request }).request = ((
+    _url: unknown,
+    options: https.RequestOptions,
+    callback: (res: http.IncomingMessage) => void,
+  ) => {
+    const fakeReq = new EventEmitter() as http.ClientRequest;
+    fakeReq.setTimeout = (() => fakeReq) as unknown as http.ClientRequest['setTimeout'];
+    fakeReq.destroy = (() => fakeReq) as unknown as http.ClientRequest['destroy'];
+    fakeReq.end = (() => {
+      options.lookup?.('dualstack.example.test', { all: false }, (_err, _addr, family) => {
+        attemptedFamilies.push(Number(family));
+        queueMicrotask(() => {
+          const fakeRes = new EventEmitter() as http.IncomingMessage;
+          fakeRes.statusCode = 200;
+          fakeRes.complete = false;
+          fakeRes.rawHeaders = [
+            'Content-Type',
+            'image/png',
+            'Content-Length',
+            String(body.length),
+          ];
+          fakeRes.destroy = (() => fakeRes) as unknown as http.IncomingMessage['destroy'];
+          callback(fakeRes);
+          fakeRes.emit('data', body.subarray(0, 2));
+        });
+      });
+      return fakeReq;
+    }) as unknown as http.ClientRequest['end'];
+    return fakeReq;
+  }) as unknown as typeof https.request;
+
+  try {
+    const resolver = new SafeImageInputResolver(
+      { timeoutMs: 150 },
+      { lookup: async () => [PUBLIC_IPV6_ADDRESS, PUBLIC_ADDRESS] },
+    );
+    await assert.rejects(
+      resolver.resolve('https://dualstack.example.test/slow-body.png', {
+        field: FIELD,
+        maxBytes: 100_000,
+      }),
+      (error: unknown) =>
+        error instanceof ImageInputError &&
+        error.code === 'timeout' &&
+        error.statusCode === 504,
+    );
+    assert.deepEqual(attemptedFamilies, [6]);
+  } finally {
+    (https as unknown as { request: typeof https.request }).request = origHttpsRequest;
+  }
+});
+
+test('keeps a dual-stack response body alive past the connect cap without failover', async () => {
+  const body = png(2, 2);
+  const origHttpsRequest = https.request;
+  const attemptedFamilies: number[] = [];
+  const bodyTimers: Array<ReturnType<typeof setTimeout>> = [];
+
+  (https as unknown as { request: typeof https.request }).request = ((
+    _url: unknown,
+    options: https.RequestOptions,
+    callback: (res: http.IncomingMessage) => void,
+  ) => {
+    const fakeReq = new EventEmitter() as http.ClientRequest;
+    fakeReq.setTimeout = (() => fakeReq) as unknown as http.ClientRequest['setTimeout'];
+    fakeReq.destroy = (() => fakeReq) as unknown as http.ClientRequest['destroy'];
+    fakeReq.end = (() => {
+      options.lookup?.('dualstack.example.test', { all: false }, (_err, _addr, family) => {
+        attemptedFamilies.push(Number(family));
+        queueMicrotask(() => {
+          const fakeRes = new EventEmitter() as http.IncomingMessage;
+          fakeRes.statusCode = 200;
+          fakeRes.complete = true;
+          fakeRes.rawHeaders = [
+            'Content-Type',
+            'image/png',
+            'Content-Length',
+            String(body.length),
+          ];
+          fakeRes.destroy = (() => fakeRes) as unknown as http.IncomingMessage['destroy'];
+          callback(fakeRes);
+          bodyTimers.push(setTimeout(() => {
+            fakeRes.emit('data', body);
+            fakeRes.emit('end');
+          }, 2_300));
+        });
+      });
+      return fakeReq;
+    }) as unknown as http.ClientRequest['end'];
+    return fakeReq;
+  }) as unknown as typeof https.request;
+
+  try {
+    const resolver = new SafeImageInputResolver(
+      { timeoutMs: 4_200 },
+      { lookup: async () => [PUBLIC_IPV6_ADDRESS, PUBLIC_ADDRESS] },
+    );
+    const resolved = await resolver.resolve('https://dualstack.example.test/slow-success.png', {
+      field: FIELD,
+      maxBytes: 100_000,
+    });
+    assert.equal(resolved.dataUrl, dataUrl('image/png', body));
+    assert.deepEqual(attemptedFamilies, [6]);
+  } finally {
+    for (const bodyTimer of bodyTimers) {
+      clearTimeout(bodyTimer);
+    }
+    (https as unknown as { request: typeof https.request }).request = origHttpsRequest;
+  }
+
+  // Synchronous onResponseStart inside request() must preserve the full body deadline
+  // instead of being overwritten by the shorter connect timeout cap.
+  const syncAttempts: Array<{ family: 4 | 6; timeoutMs: number }> = [];
+  const syncBodyTimers: Array<ReturnType<typeof setTimeout>> = [];
+  const syncResolver = injectedResolver(
+    {
+      lookup: async () => [PUBLIC_IPV6_ADDRESS, PUBLIC_ADDRESS],
+      request: (request) => {
+        syncAttempts.push({ family: request.address.family, timeoutMs: request.timeoutMs });
+        request.onResponseStart?.();
+        return new Promise<ImageTransportResponse>((resolve) => {
+          syncBodyTimers.push(setTimeout(() => resolve(imageResponse(body)), 2_300));
+        });
+      },
+    },
+    4_200,
+  );
+  try {
+    const syncResolved = await syncResolver.resolve('https://dualstack.example.test/sync-start.png', {
+      field: FIELD,
+      maxBytes: 100_000,
+    });
+    assert.equal(syncResolved.dataUrl, dataUrl('image/png', body));
+    assert.deepEqual(
+      syncAttempts.map((entry) => entry.family),
+      [6],
+    );
+    assert.ok((syncAttempts[0]?.timeoutMs ?? 0) <= 2_100);
+  } finally {
+    for (const bodyTimer of syncBodyTimers) {
+      clearTimeout(bodyTimer);
+    }
+  }
+});
+
 test('fails closed on duplicate Content-Type, Content-Encoding, Content-Length, and Location headers', async () => {
   const body = png(1, 1);
   const duplicateCases: Array<{

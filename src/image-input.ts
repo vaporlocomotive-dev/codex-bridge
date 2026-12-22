@@ -89,8 +89,10 @@ export interface ResolvedImageAddress {
 
 export interface ImageTransportRequest {
   address: ResolvedImageAddress;
+  bodyTimeoutMs?: number;
   headers: Readonly<Record<string, string>>;
   maxBytes: number;
+  onResponseStart?: () => void;
   signal: AbortSignal;
   timeoutMs: number;
   url: URL;
@@ -448,24 +450,27 @@ export class SafeImageInputResolver implements ImageInputResolver {
         throw timeoutError(field);
       }
       const hasNext = index < addresses.length - 1;
-      const attemptTimeout = hasNext
+      const connectTimeoutMs = hasNext
         ? Math.min(remaining, Math.max(2_000, Math.floor(remaining / 2)))
         : remaining;
       try {
         return await this.runTimed(
-          (operationSignal, timeoutMs) =>
+          (operationSignal, timeoutMs, onResponseStart) =>
             this.dependencies.request({
               address,
+              bodyTimeoutMs: hasNext ? Math.max(1, deadline - Date.now()) : undefined,
               headers: REQUEST_HEADERS,
               maxBytes,
+              onResponseStart,
               signal: operationSignal,
               timeoutMs,
               url: new URL(currentUrl.href),
             }),
-          now + attemptTimeout,
+          deadline,
           field,
           signal,
           hasNext,
+          hasNext ? connectTimeoutMs : undefined,
         );
       } catch (error) {
         if (
@@ -537,20 +542,31 @@ export class SafeImageInputResolver implements ImageInputResolver {
   }
 
   private async runTimed<T>(
-    operation: (signal: AbortSignal, timeoutMs: number) => Promise<T>,
+    operation: (
+      signal: AbortSignal,
+      timeoutMs: number,
+      onResponseStart: () => void,
+    ) => Promise<T>,
     deadline: number,
     field: string,
     externalSignal?: AbortSignal,
     allowConnectFailover = false,
+    initialTimeoutMs?: number,
   ): Promise<T> {
     throwIfAborted(externalSignal, field);
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
       throw timeoutError(field);
     }
+    const operationTimeoutMs = initialTimeoutMs === undefined
+      ? remaining
+      : Math.min(remaining, Math.max(1, initialTimeoutMs));
 
     const controller = new AbortController();
+    let responseStarted = false;
+    let settled = false;
     let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let rejectCancellation!: (error: ImageInputError) => void;
     const cancellation = new Promise<never>((_resolve, reject) => {
       rejectCancellation = reject;
@@ -563,20 +579,53 @@ export class SafeImageInputResolver implements ImageInputResolver {
     };
     externalSignal?.addEventListener('abort', abort, { once: true });
 
+    const onTimeout = (): void => {
+      if (settled || timedOut) {
+        return;
+      }
+      timedOut = true;
+      rejectCancellation(timeoutError(field));
+      controller.abort();
+    };
+    const armTimer = (timeoutMs: number): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      timer = setTimeout(onTimeout, Math.max(1, timeoutMs));
+      timer.unref?.();
+    };
+    const onResponseStart = (): void => {
+      if (settled || timedOut || responseStarted) {
+        return;
+      }
+      responseStarted = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      const remainingDeadline = deadline - Date.now();
+      if (remainingDeadline <= 0) {
+        timedOut = true;
+        rejectCancellation(timeoutError(field));
+        controller.abort();
+        return;
+      }
+      armTimer(remainingDeadline);
+    };
+
     let operationPromise: Promise<T>;
     try {
-      operationPromise = Promise.resolve(operation(controller.signal, remaining));
+      operationPromise = Promise.resolve(
+        operation(controller.signal, operationTimeoutMs, onResponseStart),
+      );
     } catch (error) {
       operationPromise = Promise.reject(error);
     }
     void operationPromise.catch(() => undefined);
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      rejectCancellation(timeoutError(field));
-      controller.abort();
-    }, remaining);
-    timer.unref?.();
+    if (!responseStarted && !timedOut) {
+      armTimer(operationTimeoutMs);
+    }
 
     try {
       return await Promise.race([operationPromise, cancellation]);
@@ -585,7 +634,7 @@ export class SafeImageInputResolver implements ImageInputResolver {
         throw abortedError(field);
       }
       if (timedOut) {
-        if (allowConnectFailover) {
+        if (allowConnectFailover && !responseStarted) {
           throw new TransportFailure('connect_timeout');
         }
         throw timeoutError(field);
@@ -619,7 +668,11 @@ export class SafeImageInputResolver implements ImageInputResolver {
       }
       throw new ImageInputError(field + ' could not be downloaded', 'download_failed', 502);
     } finally {
-      clearTimeout(timer);
+      settled = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
       externalSignal?.removeEventListener('abort', abort);
     }
   }
@@ -765,14 +818,23 @@ async function defaultRequest(options: ImageTransportRequest): Promise<ImageTran
       }
     };
 
+    const onSocketTimeout = (): void => {
+      request.destroy();
+      finish(new TransportFailure(receivedResponse ? 'timeout' : 'connect_timeout'));
+    };
+
     const onResponse = (response: http.IncomingMessage): void => {
       receivedResponse = true;
+      options.onResponseStart?.();
       const statusCode = response.statusCode ?? 0;
       const headers = copyHeaders(response.rawHeaders);
       if (statusCode !== 200) {
         response.destroy();
         finish(undefined, { body: Buffer.alloc(0), headers, statusCode });
         return;
+      }
+      if (options.bodyTimeoutMs !== undefined) {
+        request.setTimeout(options.bodyTimeoutMs);
       }
       const rawContentLength = headers['content-length'];
       if (Array.isArray(rawContentLength) && rawContentLength.length > 1) {
@@ -847,10 +909,12 @@ async function defaultRequest(options: ImageTransportRequest): Promise<ImageTran
       finish(new TransportFailure('aborted'));
     };
     options.signal.addEventListener('abort', abort, { once: true });
-    request.setTimeout(options.timeoutMs, () => {
-      request.destroy();
-      finish(new TransportFailure(receivedResponse ? 'timeout' : 'connect_timeout'));
-    });
+    request.setTimeout(
+      receivedResponse && options.bodyTimeoutMs !== undefined
+        ? options.bodyTimeoutMs
+        : options.timeoutMs,
+      onSocketTimeout,
+    );
     request.once('error', () => finish(new TransportFailure(receivedResponse ? 'network' : 'connect')));
     if (options.signal.aborted) {
       abort();

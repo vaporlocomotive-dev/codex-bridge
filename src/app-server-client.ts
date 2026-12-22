@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import readline from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 import type { AppConfig } from './config.js';
 import { redactSensitiveText, sanitizePublicErrorMessage } from './sanitize.js';
 import type {
@@ -180,6 +181,12 @@ export class CodexUpstreamError extends Error {
 }
 
 const MODEL_CACHE_TTL_MS = 60_000;
+const MAX_STDERR_LINE_CHARS = 8_192;
+const GRACEFUL_EXIT_WAIT_MS = 300;
+const WINDOWS_TASKKILL_TIMEOUT_MS = 2_000;
+const POST_KILL_WAIT_MS = 500;
+const POSIX_SIGTERM_WAIT_MS = 200;
+const POSIX_SIGKILL_WAIT_MS = 300;
 const GPT_56_MODEL_PATTERN = /^gpt-5\.6(?:-|$)/i;
 const DEFAULT_MODEL_ALIASES = new Set(['codex-bridge', 'codex-translator']);
 const ALLOWED_CHILD_ENV_NAMES = new Set([
@@ -244,6 +251,236 @@ export function buildCodexChildEnv(sourceEnv: NodeJS.ProcessEnv = process.env): 
 
 export function appServerStartupTimeoutMs(requestTimeoutMs: number): number {
   return Math.max(20_000, requestTimeoutMs);
+}
+
+export function attachRedactedStderrLogger(
+  stderr: NodeJS.ReadableStream,
+  log: (message: string) => void,
+): void {
+  const decoder = new StringDecoder('utf8');
+  let buffer = '';
+  let discardingOverlongLine = false;
+  const emitLine = (rawLine: string, truncated = false): void => {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    const message = redactSensitiveText(line);
+    if (truncated) {
+      const capped =
+        message.length > MAX_STDERR_LINE_CHARS
+          ? message.slice(0, MAX_STDERR_LINE_CHARS)
+          : message;
+      log('[codex] ' + (capped ? capped + ' [truncated]' : '[truncated]'));
+      return;
+    }
+    if (message.length > MAX_STDERR_LINE_CHARS) {
+      log('[codex] ' + message.slice(0, MAX_STDERR_LINE_CHARS) + ' [truncated]');
+      return;
+    }
+    if (message) {
+      log('[codex] ' + message);
+    }
+  };
+  const emitTruncatedPrefix = (rawPrefix: string): void => {
+    // Drop any incomplete trailing non-whitespace token straddling MAX_STDERR_LINE_CHARS
+    // so secrets split across the cap cannot bypass redaction.
+    const lastSpace = Math.max(rawPrefix.lastIndexOf(' '), rawPrefix.lastIndexOf('\t'));
+    const safePrefix = lastSpace >= 0 ? rawPrefix.slice(0, lastSpace) : '';
+    emitLine(safePrefix, true);
+  };
+  const flushRemaining = (): void => {
+    const tail = decoder.end();
+    if (discardingOverlongLine) {
+      buffer = '';
+      discardingOverlongLine = false;
+      return;
+    }
+    buffer += tail;
+    if (buffer.length > 0) {
+      const remaining = buffer;
+      buffer = '';
+      emitLine(remaining);
+    }
+  };
+
+  stderr.on('data', (chunk: Buffer | string) => {
+    let text = typeof chunk === 'string' ? chunk : decoder.write(chunk);
+    if (discardingOverlongLine) {
+      const newlineIndex = text.indexOf('\n');
+      if (newlineIndex < 0) {
+        return;
+      }
+      discardingOverlongLine = false;
+      text = text.slice(newlineIndex + 1);
+    }
+    buffer += text;
+    let newlineIndex = buffer.indexOf('\n');
+    while (newlineIndex >= 0) {
+      emitLine(buffer.slice(0, newlineIndex));
+      buffer = buffer.slice(newlineIndex + 1);
+      newlineIndex = buffer.indexOf('\n');
+    }
+    if (buffer.length > MAX_STDERR_LINE_CHARS) {
+      emitTruncatedPrefix(buffer.slice(0, MAX_STDERR_LINE_CHARS));
+      buffer = '';
+      discardingOverlongLine = true;
+    }
+  });
+  stderr.once('end', flushRemaining);
+  stderr.once('close', flushRemaining);
+}
+
+function hasProcessExited(child: ChildProcessWithoutNullStreams): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+function waitForChildExit(
+  child: ChildProcessWithoutNullStreams,
+  timeoutMs: number,
+): Promise<boolean> {
+  if (hasProcessExited(child)) {
+    return Promise.resolve(true);
+  }
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      child.off('exit', onExit);
+      child.off('close', onExit);
+    };
+    const finish = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve(hasProcessExited(child));
+    };
+    const onExit = () => finish();
+    child.once('exit', onExit);
+    child.once('close', onExit);
+    timer = setTimeout(finish, timeoutMs);
+    timer.unref?.();
+    if (hasProcessExited(child)) {
+      finish();
+    }
+  });
+}
+
+function killWindowsProcessTree(
+  child: ChildProcessWithoutNullStreams,
+  pid: number,
+): Promise<void> {
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    const finish = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      resolve();
+    };
+    let killer: ReturnType<typeof spawn>;
+    try {
+      killer = spawn('taskkill.exe', ['/T', '/F', '/PID', String(pid)], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+    } catch {
+      try {
+        if (!child.killed) {
+          child.kill();
+        }
+      } catch {
+        // Ignore kill failures during teardown.
+      }
+      finish();
+      return;
+    }
+    killer.once('error', () => {
+      try {
+        if (!child.killed) {
+          child.kill();
+        }
+      } catch {
+        // Ignore kill failures during teardown.
+      }
+      finish();
+    });
+    killer.once('exit', finish);
+    killer.once('close', finish);
+    timer = setTimeout(() => {
+      try {
+        if (!killer.killed) {
+          killer.kill();
+        }
+      } catch {
+        // Ignore taskkill timeout cleanup failures.
+      }
+      finish();
+    }, WINDOWS_TASKKILL_TIMEOUT_MS);
+    timer.unref?.();
+  });
+}
+
+export async function terminateChildProcess(
+  child: ChildProcessWithoutNullStreams,
+): Promise<void> {
+  if (typeof child.once !== 'function') {
+    if (!child.killed) {
+      child.kill();
+    }
+    return;
+  }
+  try {
+    child.stdin?.end();
+  } catch {
+    // Ignore errors closing stdin on an already-exiting child.
+  }
+  if (hasProcessExited(child)) {
+    return;
+  }
+  if (await waitForChildExit(child, GRACEFUL_EXIT_WAIT_MS)) {
+    return;
+  }
+  if (
+    process.platform === 'win32' &&
+    typeof child.pid === 'number' &&
+    Number.isInteger(child.pid) &&
+    child.pid > 0
+  ) {
+    await killWindowsProcessTree(child, child.pid);
+    if (!hasProcessExited(child) && !child.killed) {
+      try {
+        child.kill();
+      } catch {
+        // Ignore kill failures during teardown.
+      }
+    }
+    await waitForChildExit(child, POST_KILL_WAIT_MS);
+    return;
+  }
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    // Ignore kill failures during teardown.
+  }
+  if (await waitForChildExit(child, POSIX_SIGTERM_WAIT_MS)) {
+    return;
+  }
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    // Ignore kill failures during teardown.
+  }
+  await waitForChildExit(child, POSIX_SIGKILL_WAIT_MS);
 }
 
 export class CodexAppServerClient implements StructuredRunner {
@@ -581,16 +818,17 @@ export class CodexAppServerClient implements StructuredRunner {
   async stop(): Promise<void> {
     this.stopping = true;
     this.startupEpoch += 1;
+    const child = this.child;
+    this.child = null;
     this.lineReader?.close();
     this.lineReader = null;
-    if (this.child && !this.child.killed) {
-      this.child.kill();
-    }
-    this.child = null;
     this.failAll(new Error('Codex app-server stopped'));
     this.startPromise = null;
     this.status = { ready: false, authMode: null, planType: null };
     this.clearModelCatalog();
+    if (child) {
+      await terminateChildProcess(child);
+    }
   }
 
   private async loadModelCatalog(): Promise<CodexModel[]> {
@@ -611,6 +849,16 @@ export class CodexAppServerClient implements StructuredRunner {
     this.modelCatalogPromise = null;
   }
 
+  private invalidateAuthState(): void {
+    this.status = {
+      ready: false,
+      authMode: null,
+      planType: null,
+      error: 'Run npm run codex:login before using Codex Bridge',
+    };
+    this.clearModelCatalog();
+  }
+
   private async ensureStarted(): Promise<void> {
     if (this.child && this.startPromise === null) {
       return;
@@ -625,14 +873,12 @@ export class CodexAppServerClient implements StructuredRunner {
       await starting;
     } catch (error) {
       const normalized = error instanceof Error ? error : new Error(String(error));
+      let childToTerminate: ChildProcessWithoutNullStreams | null = null;
       if (this.startPromise === starting) {
+        childToTerminate = this.child;
+        this.child = null;
         this.lineReader?.close();
         this.lineReader = null;
-        const child = this.child;
-        this.child = null;
-        if (child && !child.killed) {
-          child.kill();
-        }
         this.status = {
           ready: false,
           authMode: null,
@@ -640,6 +886,9 @@ export class CodexAppServerClient implements StructuredRunner {
           error: sanitizePublicErrorMessage(normalized),
         };
         this.failAll(normalized);
+      }
+      if (childToTerminate) {
+        await terminateChildProcess(childToTerminate);
       }
       throw normalized;
     } finally {
@@ -669,12 +918,7 @@ export class CodexAppServerClient implements StructuredRunner {
     this.lineReader = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     this.lineReader.on('line', (line) => this.handleLine(line));
     child.stdin.on('error', (error) => this.handleExit(error, child));
-    child.stderr.on('data', (chunk: Buffer) => {
-      const message = redactSensitiveText(chunk.toString('utf8'));
-      if (message) {
-        this.log('[codex] ' + message);
-      }
-    });
+    attachRedactedStderrLogger(child.stderr, (message) => this.log(message));
     child.once('error', (error) => this.handleExit(error, child));
     child.once('exit', (code, signal) => {
       this.handleExit(
@@ -711,10 +955,7 @@ export class CodexAppServerClient implements StructuredRunner {
     expectedChild: ChildProcessWithoutNullStreams | null = this.child,
     expectedEpoch = this.startupEpoch,
   ): Promise<void> {
-    const account = await this.request<{
-      account: { type?: string; planType?: string | null } | null;
-      requiresOpenaiAuth: boolean;
-    }>('account/read', { refreshToken: false }, timeoutMs);
+    const account = await this.request<unknown>('account/read', { refreshToken: false }, timeoutMs);
     if (
       this.stopping ||
       this.startupEpoch !== expectedEpoch ||
@@ -722,12 +963,21 @@ export class CodexAppServerClient implements StructuredRunner {
     ) {
       throw new Error('Codex app-server stopped');
     }
-    const authMode = account.account?.type ?? null;
-    const ready = account.requiresOpenaiAuth ? account.account !== null : true;
+    if (!account || typeof account !== 'object' || Array.isArray(account)) {
+      throw new CodexProtocolError('Codex returned an invalid account status');
+    }
+    const record = account as { account?: unknown; requiresOpenaiAuth?: unknown };
+    const requiresOpenaiAuth =
+      typeof record.requiresOpenaiAuth === 'boolean' ? record.requiresOpenaiAuth : true;
+    const accountRecord =
+      record.account && typeof record.account === 'object' && !Array.isArray(record.account)
+        ? (record.account as { type?: unknown; planType?: unknown })
+        : null;
+    const ready = requiresOpenaiAuth ? accountRecord !== null : true;
     this.status = {
       ready,
-      authMode,
-      planType: account.account?.planType ?? null,
+      authMode: typeof accountRecord?.type === 'string' ? accountRecord.type : null,
+      planType: typeof accountRecord?.planType === 'string' ? accountRecord.planType : null,
       error: ready ? undefined : 'Run npm run codex:login before using Codex Bridge',
     };
   }
@@ -930,7 +1180,11 @@ export class CodexAppServerClient implements StructuredRunner {
       if (activeWaiter) {
         activeWaiter.interrupt.interruptSent = true;
       }
-      this.rejectTurn(threadId, mapTurnError(params.error, 'Codex turn failed'));
+      const mappedError = mapTurnError(params.error, 'Codex turn failed');
+      if (mappedError instanceof CodexAuthenticationError && !this.stopping) {
+        this.invalidateAuthState();
+      }
+      this.rejectTurn(threadId, mappedError);
       return;
     }
 
@@ -951,7 +1205,14 @@ export class CodexAppServerClient implements StructuredRunner {
       } | undefined;
       if (turn?.status && turn.status !== 'completed') {
         waiter.interrupt.interruptSent = true;
-        this.rejectTurn(threadId, mapTurnError(turn.error, 'Codex turn ' + turn.status));
+        const mappedError =
+          turn.status === 'interrupted' && !turn.error
+            ? new CodexCancelledError('Codex turn interrupted')
+            : mapTurnError(turn.error, 'Codex turn ' + turn.status);
+        if (mappedError instanceof CodexAuthenticationError && !this.stopping) {
+          this.invalidateAuthState();
+        }
+        this.rejectTurn(threadId, mappedError);
         return;
       }
       const finalItems = Array.isArray(turn?.items)

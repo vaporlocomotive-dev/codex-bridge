@@ -1,25 +1,49 @@
 ﻿$ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
+Set-Location -LiteralPath $root
 $configFile = Join-Path $root "config.ps1"
 if (Test-Path -LiteralPath $configFile -PathType Leaf) {
     . $configFile
 }
-if ([string]::IsNullOrWhiteSpace($env:CODEX_BRIDGE_HOME) -and [string]::IsNullOrWhiteSpace($env:CODEX_TRANSLATOR_HOME)) {
+$bridgeHomeEnv = $env:CODEX_BRIDGE_HOME
+$legacyHomeEnv = $env:CODEX_TRANSLATOR_HOME
+if (($null -ne $bridgeHomeEnv -and [string]::IsNullOrWhiteSpace($bridgeHomeEnv)) -or ($null -eq $bridgeHomeEnv -and [string]::IsNullOrWhiteSpace($legacyHomeEnv))) {
     $env:CODEX_BRIDGE_HOME = $root
 }
 
 function Get-EnvValue([string]$CurrentName, [string]$LegacyName, [string]$Fallback) {
     $current = [Environment]::GetEnvironmentVariable($CurrentName)
-    if (-not [string]::IsNullOrWhiteSpace($current)) { return $current }
+    if ($null -ne $current) {
+        $trimmed = $current.Trim()
+        if ($trimmed) { return $trimmed }
+        return $Fallback
+    }
     $legacy = [Environment]::GetEnvironmentVariable($LegacyName)
-    if (-not [string]::IsNullOrWhiteSpace($legacy)) { return $legacy }
+    if ($null -ne $legacy) {
+        $trimmed = $legacy.Trim()
+        if ($trimmed) { return $trimmed }
+        return $Fallback
+    }
     return $Fallback
 }
 
 function Resolve-RootPath([string]$Root, [string]$PathValue) {
     $trimmed = $PathValue.Trim()
-    if ([System.IO.Path]::IsPathRooted($trimmed)) {
+    if ($trimmed -match '^(\\\\|//)' -or $trimmed -match '^[A-Za-z]:[\\/]') {
+        return [System.IO.Path]::GetFullPath($trimmed)
+    }
+    if ($trimmed -match '^[\\/]') {
+        $rootDrive = [System.IO.Path]::GetPathRoot($Root)
+        $relative = $trimmed.TrimStart('\', '/')
+        return [System.IO.Path]::GetFullPath((Join-Path $rootDrive $relative))
+    }
+    if ($trimmed -match '^([A-Za-z]):(?![\\/])') {
+        $rootDrive = [System.IO.Path]::GetPathRoot($Root)
+        $pathDrive = $Matches[1] + ':'
+        if ($pathDrive.Equals($rootDrive.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase)) {
+            return [System.IO.Path]::GetFullPath((Join-Path $Root $trimmed.Substring(2)))
+        }
         return [System.IO.Path]::GetFullPath($trimmed)
     }
     return [System.IO.Path]::GetFullPath((Join-Path $Root $trimmed))

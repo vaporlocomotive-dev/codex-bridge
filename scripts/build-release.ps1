@@ -237,6 +237,10 @@ $nodeVersion = (& node.exe -p "process.versions.node").Trim()
 if ($nodeVersion -notmatch '^\d+\.\d+\.\d+$') {
     throw "Invalid Node.js version string: $nodeVersion"
 }
+$nodeMajor = [int]($nodeVersion.Split('.')[0])
+if ($nodeMajor -lt 24) {
+    throw "Node.js 24 or newer is required to build a release. Found: $nodeVersion"
+}
 $nodeArchiveName = "node-v$nodeVersion-win-x64.zip"
 $nodeBaseUrl = "https://nodejs.org/dist/v$nodeVersion"
 $nodeArchive = Join-Path $releaseRoot $nodeArchiveName

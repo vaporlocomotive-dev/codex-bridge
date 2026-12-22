@@ -30,7 +30,7 @@ const WINDOWS_DRIVE_PATH_PATTERN =
 const UNC_PATH_PATTERN =
   /(^|[^\\])\\\\(?:[^\s\\/"'`,;}\]:](?:[^\s\\/"'`,;}\]:]| [^\s\\/"'`,;}\]:]|\\[^\s\\/"'`,;}\]:])*\\[^\s"'`,;)}\]]*|[^\s\\"'`,;)}\]][^\s"'`,;)}\]]*)/g;
 const POSIX_SENSITIVE_PATH_PATTERN =
-  /(^|[\s"'`(=:])\/(?:Users|home|var|tmp|etc|opt|proc|root)\/[^\s"'`,;)}\]]+/g;
+  /(^|[\s"'`(=:])(?:file:\/\/)?\/(?:Users|home|var|tmp|etc|opt|proc|root)\/(?:[^\s\\/"'`,;)}\]:](?:[^\s\\/"'`,;)}\]:]| [^\s\\/"'`,;)}\]:]|\/[^\s\\/"'`,;)}\]:])*\/[^\s"'`,;)}\]]*|[^\s"'`,;)}\]]+)/g;
 
 export interface RedactOptions {
   preserveNewlines?: boolean;

@@ -80,6 +80,7 @@ export class TranslationCache {
           if (typeof record.key === 'string' && typeof record.value === 'string') {
             this.values.delete(record.key);
             this.values.set(record.key, record.value);
+            this.trim();
             this.diskEntries += 1;
           }
         } catch {

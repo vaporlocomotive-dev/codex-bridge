@@ -578,6 +578,23 @@ function validateChatRequest(body: JsonObject): ValidatedRequestMetadata {
   ) {
     throw new InputError('parallel_tool_calls is not supported');
   }
+  if (body.background !== undefined && body.background !== null && body.background !== false) {
+    throw new InputError('Background responses are not supported');
+  }
+  if (
+    body.truncation !== undefined &&
+    body.truncation !== null &&
+    body.truncation !== 'disabled'
+  ) {
+    throw new InputError('Only truncation="disabled" is supported');
+  }
+  if (
+    body.include !== undefined &&
+    body.include !== null &&
+    (!Array.isArray(body.include) || body.include.length > 0)
+  ) {
+    throw new InputError('include is not supported');
+  }
   if (
     body.presence_penalty !== undefined &&
     body.presence_penalty !== null &&
@@ -615,6 +632,10 @@ function validateChatRequest(body: JsonObject): ValidatedRequestMetadata {
     'service_tier',
     'prediction',
     'web_search_options',
+    'previous_response_id',
+    'conversation',
+    'prompt',
+    'max_tool_calls',
   ]);
   if (body.stream_options !== undefined && body.stream_options !== null) {
     if (body.stream !== true) {
@@ -689,6 +710,15 @@ function validateResponsesRequest(body: JsonObject): ValidatedRequestMetadata {
   ) {
     throw new InputError('Only truncation="disabled" is supported');
   }
+  if (body.modalities !== undefined && body.modalities !== null) {
+    if (
+      !Array.isArray(body.modalities) ||
+      body.modalities.length !== 1 ||
+      body.modalities[0] !== 'text'
+    ) {
+      throw new InputError('Only text output is supported');
+    }
+  }
   validateUser(body.user);
   validateMetadata(body.metadata);
   if (body.stream_options !== undefined && body.stream_options !== null) {
@@ -707,6 +737,14 @@ function validateResponsesRequest(body: JsonObject): ValidatedRequestMetadata {
     'prompt',
     'max_tool_calls',
     'service_tier',
+    'functions',
+    'function_call',
+    'audio',
+    'seed',
+    'logit_bias',
+    'top_logprobs',
+    'web_search_options',
+    'prediction',
   ]);
   let responseFormat: ResponseFormatSpec | undefined;
   if (body.text !== undefined && body.text !== null) {

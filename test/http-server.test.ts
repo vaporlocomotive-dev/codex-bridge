@@ -1056,6 +1056,76 @@ test('rejects store, parallel_tool_calls, and invalid metadata while preserving 
   }
 });
 
+test('rejects unsupported background, truncation, include, stateful, and modality fields', async (context) => {
+  const { base } = await startFixture(context);
+  const invalidCases: Array<{ path: string; body: Record<string, unknown> }> = [
+    {
+      path: '/v1/chat/completions',
+      body: { background: true, messages: [{ role: 'user', content: 'Hi' }] },
+    },
+    {
+      path: '/v1/chat/completions',
+      body: { truncation: 'auto', messages: [{ role: 'user', content: 'Hi' }] },
+    },
+    {
+      path: '/v1/chat/completions',
+      body: { include: ['reasoning.encrypted_content'], messages: [{ role: 'user', content: 'Hi' }] },
+    },
+    {
+      path: '/v1/chat/completions',
+      body: { previous_response_id: 'resp_old', messages: [{ role: 'user', content: 'Hi' }] },
+    },
+    {
+      path: '/v1/chat/completions',
+      body: { conversation: 'conv_old', messages: [{ role: 'user', content: 'Hi' }] },
+    },
+    {
+      path: '/v1/responses',
+      body: { input: 'Hi', functions: [{ name: 'f' }] },
+    },
+    {
+      path: '/v1/responses',
+      body: { input: 'Hi', function_call: { name: 'f' } },
+    },
+    {
+      path: '/v1/responses',
+      body: { input: 'Hi', audio: { voice: 'alloy' } },
+    },
+    {
+      path: '/v1/responses',
+      body: { input: 'Hi', seed: 1 },
+    },
+    {
+      path: '/v1/responses',
+      body: { input: 'Hi', modalities: ['image'] },
+    },
+  ];
+  for (const entry of invalidCases) {
+    const response = await authorizedFetch(base + entry.path, {
+      method: 'POST',
+      body: JSON.stringify(entry.body),
+    });
+    assert.equal(response.status, 400, entry.path + ': ' + JSON.stringify(entry.body));
+  }
+
+  const acceptedChat = await authorizedFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      background: false,
+      truncation: 'disabled',
+      include: [],
+      messages: [{ role: 'user', content: 'Hi' }],
+    }),
+  });
+  assert.equal(acceptedChat.status, 200);
+
+  const acceptedResponses = await authorizedFetch(base + '/v1/responses', {
+    method: 'POST',
+    body: JSON.stringify({ input: 'Hi', modalities: ['text'] }),
+  });
+  assert.equal(acceptedResponses.status, 200);
+});
+
 test('redacts secrets, filesystem paths, OS errors, and stack traces across HTTP, SSE, and health', async (context) => {
   const { base } = await startFixture(context, {
     status: {

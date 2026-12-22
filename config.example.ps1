@@ -13,7 +13,7 @@
 # $env:CODEX_BRIDGE_TIMEOUT_MS = "90000" # Queue, body, preparation, and generation.
 # JSON body limit in bytes (12 MiB default, 16 MiB max for Chat/Responses including inline images; /translate stays capped at 1 MiB).
 # $env:CODEX_BRIDGE_BODY_LIMIT = "12582912"
-# $env:CODEX_BRIDGE_MAX_TEXT_CHARS = "12000" # Includes every /translate prompt field.
+# $env:CODEX_BRIDGE_MAX_TEXT_CHARS = "12000" # Per-field limit for text, context, and glossary.
 # $env:CODEX_BRIDGE_MAX_CONCURRENCY = "4" # Shared HTTP admission for generation routes.
 # $env:CODEX_BRIDGE_BATCH_WINDOW_MS = "80"
 # $env:CODEX_BRIDGE_MAX_BATCH_ITEMS = "16"

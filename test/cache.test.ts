@@ -326,6 +326,36 @@ test('streams initialize and batched compact across >64 KiB, empty files, CRLF, 
   }
 });
 
+test('keeps bounded in-memory entries and latest LRU order while streaming initialize', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-cache-trim-'));
+  try {
+    const cacheFile = path.join(directory, 'translations.jsonl');
+    const records = Array.from({ length: 10 }, (_, index) =>
+      JSON.stringify({
+        key: `a${index}`,
+        value: `v${index}`,
+        createdAt: '2026-01-01T00:00:00Z',
+      }),
+    );
+    records.push(
+      JSON.stringify({ key: 'a0', value: 'updated-0', createdAt: '2026-01-01T00:00:00Z' }),
+      JSON.stringify({ key: 'a1', value: 'updated-1', createdAt: '2026-01-01T00:00:00Z' }),
+    );
+    await writeFile(cacheFile, records.join('\n') + '\n', 'utf8');
+
+    const cache = new TranslationCache(cacheFile, 4, true);
+    await cache.initialize();
+    assert.equal(cache.size, 4);
+    assert.equal(cache.get('a7'), undefined);
+    assert.equal(cache.get('a8'), 'v8');
+    assert.equal(cache.get('a9'), 'v9');
+    assert.equal(cache.get('a0'), 'updated-0');
+    assert.equal(cache.get('a1'), 'updated-1');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('compacts a stable snapshot while concurrent cache hits reorder LRU entries', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-cache-snapshot-'));
   try {

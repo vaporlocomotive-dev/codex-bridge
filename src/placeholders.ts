@@ -11,7 +11,7 @@ export interface ProtectedText {
 }
 
 const PLACEHOLDER_PATTERN =
-  /<\/?[A-Za-z][^<>\r\n]*>|%(?:%|(?:\d{1,6}\$)?[-+#0']*(?:[1-9]\d*)?(?:\.\d+)?[A-Za-z])|\{[\dA-Za-z_][^{}\r\n]*\}|\\(?:[nrt]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})|\[\/?[A-Za-z][^\[\]\r\n]*\]/g;
+  /<\/?[A-Za-z][^<>\r\n]*>|%(?:%|(?:\d{1,6}\$)?[-+#0']*(?:[1-9]\d*)?(?:\.\d+)?[A-Za-z])|\{[\dA-Za-z_][^{}\r\n]*\}|\\(?:[nrt]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})|\[\/?[A-Za-z][^\[\]\r\n]*\]|__CXPH_[A-F0-9]{10}X*_\d+__/g;
 
 export function protectPlaceholders(input: string, namespace = ''): ProtectedText {
   let salt = createHash('sha256')
@@ -32,16 +32,25 @@ export function protectPlaceholders(input: string, namespace = ''): ProtectedTex
 }
 
 export function restorePlaceholders(output: string, placeholders: Placeholder[]): string {
-  let restored = output;
+  const values = new Map(placeholders.map((placeholder) => [placeholder.marker, placeholder.value]));
+  const counts = new Map<string, number>();
+  let hasUnknownMarker = false;
+  const scanPattern = /__CXPH_[A-F0-9]{10}X*_\d+__/g;
+  for (const match of output.matchAll(scanPattern)) {
+    const marker = match[0];
+    if (!values.has(marker)) {
+      hasUnknownMarker = true;
+      continue;
+    }
+    counts.set(marker, (counts.get(marker) ?? 0) + 1);
+  }
   for (const placeholder of placeholders) {
-    const occurrences = restored.split(placeholder.marker).length - 1;
-    if (occurrences !== 1) {
+    if ((counts.get(placeholder.marker) ?? 0) !== 1) {
       throw new Error('Codex changed or removed a protected placeholder');
     }
-    restored = restored.replace(placeholder.marker, () => placeholder.value);
   }
-  if (/__CXPH_[A-F0-9]{10}X*_\d+__/.test(restored)) {
+  if (hasUnknownMarker) {
     throw new Error('Codex returned an unknown protected placeholder');
   }
-  return restored;
+  return output.replace(/__CXPH_[A-F0-9]{10}X*_\d+__/g, (marker) => values.get(marker) ?? marker);
 }

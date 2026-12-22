@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import {
   appServerStartupTimeoutMs,
   assertReasoningEffortSupported,
+  attachRedactedStderrLogger,
   buildCodexChildEnv,
   CodexAppServerClient,
   CodexAuthenticationError,
@@ -1792,6 +1795,275 @@ test('rejects completed turn missing final_answer with CodexProtocolError', asyn
       error.message === 'Codex returned no final response',
   );
 });
+
+test('stop ends stdin and terminates a real wrapper child and grandchild process tree', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-tree-kill-'));
+  const grandchildPidFile = path.join(dir, 'grandchild.pid');
+  const stdinEndedFile = path.join(dir, 'stdin-ended.txt');
+  const wrapperScript = path.join(dir, 'wrapper.mjs');
+  const grandchildScript = path.join(dir, 'grandchild.mjs');
+
+  await writeFile(grandchildScript, 'setInterval(() => {}, 10_000);\n', 'utf8');
+  await writeFile(
+    wrapperScript,
+    [
+      "import { spawn } from 'node:child_process';",
+      "import { writeFileSync } from 'node:fs';",
+      `const child = spawn(process.execPath, [${JSON.stringify(grandchildScript)}], { stdio: 'ignore', windowsHide: true });`,
+      `writeFileSync(${JSON.stringify(grandchildPidFile)}, String(child.pid), 'utf8');`,
+      'process.stdin.resume();',
+      `process.stdin.once('end', () => { writeFileSync(${JSON.stringify(stdinEndedFile)}, 'ended', 'utf8'); });`,
+      'setInterval(() => {}, 10_000);',
+    ].join('\n'),
+    'utf8',
+  );
+
+  const child = spawn(process.execPath, [wrapperScript], {
+    cwd: dir,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const client = new CodexAppServerClient(
+    clientConfig({ dataDirectory: dir, runtimeDirectory: dir }),
+    () => undefined,
+  );
+  (client as unknown as { child: unknown }).child = child;
+
+  let grandchildPid = 0;
+  try {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      try {
+        const raw = (await readFile(grandchildPidFile, 'utf8')).trim();
+        const parsed = Number(raw);
+        if (Number.isInteger(parsed) && parsed > 0) {
+          grandchildPid = parsed;
+          break;
+        }
+      } catch {
+        // Wait for wrapper to spawn grandchild and write PID file.
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(grandchildPid > 0, 'expected wrapper to write grandchild PID');
+    assert.ok(child.pid && child.pid > 0);
+    assert.equal(isProcessAlive(child.pid), true);
+    assert.equal(isProcessAlive(grandchildPid), true);
+
+    await client.stop();
+
+    assert.equal(await readFile(stdinEndedFile, 'utf8'), 'ended');
+    assert.equal(isProcessAlive(child.pid), false, 'wrapper child should be terminated');
+    let grandchildAlive = isProcessAlive(grandchildPid);
+    for (let attempt = 0; grandchildAlive && attempt < 20; attempt += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      grandchildAlive = isProcessAlive(grandchildPid);
+    }
+    assert.equal(grandchildAlive, false, 'grandchild process should be terminated');
+  } finally {
+    if (grandchildPid > 0 && isProcessAlive(grandchildPid)) {
+      try {
+        process.kill(grandchildPid, 'SIGKILL');
+      } catch {
+        // Already exited.
+      }
+    }
+    if (child.pid && isProcessAlive(child.pid)) {
+      try {
+        process.kill(child.pid, 'SIGKILL');
+      } catch {
+        // Already exited.
+      }
+    }
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('invalidates auth state and modelCatalog on unauthorized errors and maps interrupted turn to CodexCancelledError', async () => {
+  for (const via of ['error', 'turn/completed'] as const) {
+    const client = new CodexAppServerClient(clientConfig(), () => undefined);
+    let accountReads = 0;
+    const stubChild = { killed: false, kill() { this.killed = true; } };
+    const harness = client as unknown as {
+      child: unknown;
+      status: { ready: boolean; authMode: string | null; planType: string | null; error?: string };
+      modelCatalog: { models: CodexModel[]; expiresAt: number } | null;
+      handleNotification(method: string, params: Record<string, unknown>): void;
+      waitForTurn(threadId: string, options: Record<string, unknown>): Promise<unknown>;
+      request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown>;
+    };
+    harness.child = stubChild;
+    harness.status = { ready: true, authMode: 'chatgpt', planType: 'plus' };
+    harness.modelCatalog = {
+      models: normalizeGpt56Models(RAW_MODELS),
+      expiresAt: Date.now() + 60_000,
+    };
+    harness.request = async (method) => {
+      if (method === 'account/read') {
+        accountReads += 1;
+        return { account: null, requiresOpenaiAuth: true };
+      }
+      return {};
+    };
+
+    const threadId = 'thread-unauth-' + via;
+    const pending = harness.waitForTurn(threadId, {});
+    if (via === 'error') {
+      harness.handleNotification('error', {
+        threadId,
+        willRetry: false,
+        error: { message: 'Token expired', codexErrorInfo: 'unauthorized' },
+      });
+    } else {
+      harness.handleNotification('turn/completed', {
+        threadId,
+        turn: {
+          status: 'failed',
+          error: { message: 'Token expired', codexErrorInfo: 'unauthorized' },
+        },
+      });
+    }
+
+    await assert.rejects(pending, (error: unknown) => error instanceof CodexAuthenticationError);
+    assert.equal(harness.status.ready, false);
+    assert.equal(harness.modelCatalog, null);
+
+    const refreshed = await client.getStatus();
+    assert.equal(accountReads, 1);
+    assert.equal(refreshed.ready, false);
+  }
+
+  const interruptedClient = new CodexAppServerClient(clientConfig(), () => undefined);
+  const interruptedHarness = interruptedClient as unknown as {
+    handleNotification(method: string, params: Record<string, unknown>): void;
+    waitForTurn(threadId: string, options: Record<string, unknown>): Promise<unknown>;
+  };
+  const interrupted = interruptedHarness.waitForTurn('thread-interrupted', {});
+  interruptedHarness.handleNotification('turn/completed', {
+    threadId: 'thread-interrupted',
+    turn: { status: 'interrupted' },
+  });
+  await assert.rejects(
+    interrupted,
+    (error: unknown) =>
+      error instanceof CodexCancelledError && error.message === 'Codex turn interrupted',
+  );
+});
+
+test('refreshAccountStatus fails closed on missing or invalid account/read responses', async () => {
+  const cases: Array<{
+    payload: unknown;
+    expectErrorPattern?: RegExp;
+  }> = [
+    { payload: { requiresOpenaiAuth: true } },
+    { payload: { account: null, requiresOpenaiAuth: true } },
+    { payload: null, expectErrorPattern: /invalid account status/i },
+  ];
+
+  for (const entry of cases) {
+    const client = new CodexAppServerClient(clientConfig(), () => undefined);
+    const stubChild = { killed: false, kill() { this.killed = true; } };
+    const harness = client as unknown as {
+      child: unknown;
+      status: { ready: boolean; authMode: string | null; planType: string | null; error?: string };
+      request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown>;
+    };
+    harness.child = stubChild;
+    harness.status = { ready: false, authMode: null, planType: null };
+    harness.request = async (method) => {
+      if (method === 'account/read') {
+        return entry.payload;
+      }
+      return {};
+    };
+
+    const status = await client.getStatus();
+    assert.equal(status.ready, false);
+    assert.equal(status.authMode, null);
+    assert.equal(status.planType, null);
+    if (entry.expectErrorPattern) {
+      assert.match(status.error ?? '', entry.expectErrorPattern);
+    }
+  }
+});
+
+test('attachRedactedStderrLogger preserves split UTF-8 and redacts secrets split across chunks', async () => {
+  const logs: string[] = [];
+  const stderr = new PassThrough();
+  const ended = new Promise<void>((resolve) => stderr.once('end', resolve));
+  attachRedactedStderrLogger(stderr, (message) => logs.push(message));
+
+  const korean = Buffer.from('한글', 'utf8');
+  stderr.write(korean.subarray(0, 2));
+  stderr.write(korean.subarray(2));
+  stderr.write(Buffer.from(' Authori', 'utf8'));
+  stderr.write(Buffer.from('zation: Bearer secr', 'utf8'));
+  stderr.write(Buffer.from('et123\n', 'utf8'));
+
+  stderr.write(Buffer.from('key=sk-123456', 'utf8'));
+  stderr.write(Buffer.from('7890abcdef1234567890', 'utf8'));
+  stderr.end();
+  await ended;
+
+  assert.equal(logs.length, 2);
+  for (const line of logs) {
+    assert.equal(line.includes('\uFFFD'), false, 'must not contain UTF-8 replacement characters');
+  }
+  assert.match(logs[0] ?? '', /^\[codex\] 한글 /);
+  assert.doesNotMatch(logs[0] ?? '', /secret123/);
+  assert.match(logs[0] ?? '', /\[REDACTED\]/);
+  assert.doesNotMatch(logs[1] ?? '', /sk-1234567890abcdef1234567890/);
+  assert.match(logs[1] ?? '', /\[REDACTED\]/);
+});
+
+test('attachRedactedStderrLogger never leaks secrets straddling the 8192-char overlong line boundary', async () => {
+  const logs: string[] = [];
+  const stderr = new PassThrough();
+  const ended = new Promise<void>((resolve) => stderr.once('end', resolve));
+  attachRedactedStderrLogger(stderr, (message) => logs.push(message));
+
+  // Case 1: Authorization header starts before 8192 and secret tail crosses 8192.
+  const authSecret = 'supersecret_boundary_token_999';
+  const authPad = 'a '.repeat(4085); // 8170 chars
+  stderr.write(authPad + 'Authorization: Bearer ' + authSecret + ' trailing_tail\n');
+  stderr.write('recovered after auth line\n');
+
+  // Case 2: API key straddles the 8192-char boundary across chunks without an early newline.
+  const apiKey = 'sk-boundary1234567890abcdef';
+  const keyPad = 'b '.repeat(4092); // 8184 chars -> "sk-bound" is before 8192, rest after
+  stderr.write(keyPad + apiKey.slice(0, 8));
+  stderr.write(apiKey.slice(8) + ' more_tail_bytes');
+  stderr.write('\nrecovered after key line\n');
+
+  // Case 3: Single whitespace-free overlong line containing a JWT crossing 8192, ending at EOF.
+  const jwt =
+    'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.' +
+    'eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ.' +
+    'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
+  stderr.write('x'.repeat(8150) + jwt + 'y'.repeat(200));
+  stderr.end();
+  await ended;
+
+  const combined = logs.join('\n');
+  assert.doesNotMatch(combined, /supersecret_boundary_token_999/);
+  assert.doesNotMatch(combined, /trailing_tail/);
+  assert.doesNotMatch(combined, /sk-boundary/);
+  assert.doesNotMatch(combined, /1234567890abcdef/);
+  assert.doesNotMatch(combined, /more_tail_bytes/);
+  assert.doesNotMatch(combined, /eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9/);
+  assert.doesNotMatch(combined, /SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c/);
+  assert.equal(logs.includes('[codex] recovered after auth line'), true);
+  assert.equal(logs.includes('[codex] recovered after key line'), true);
+  assert.equal(logs.includes('[codex] [truncated]'), true);
+});
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
 
 function clientConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   return {

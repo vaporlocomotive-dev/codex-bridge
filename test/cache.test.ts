@@ -201,3 +201,46 @@ test('backs off compaction after failure and recovers with a leading newline aft
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('initialize is idempotent and resets in-memory and disk bookkeeping on reload', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-cache-reinit-'));
+  try {
+    const cacheFile = path.join(directory, 'translations.jsonl');
+    await writeFile(
+      cacheFile,
+      [
+        JSON.stringify({ key: 'a', value: '1', createdAt: '2026-01-01T00:00:00Z' }),
+        JSON.stringify({ key: 'b', value: '2', createdAt: '2026-01-01T00:00:00Z' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const cache = new TranslationCache(cacheFile, 2, true);
+    await cache.initialize();
+    assert.equal(cache.size, 2);
+    assert.equal(cache.get('a'), '1');
+
+    await cache.initialize();
+    assert.equal(cache.size, 2);
+    assert.equal(cache.get('a'), '1');
+    assert.equal(cache.get('b'), '2');
+
+    // diskEntries was reset to 2 (not accumulated to 4), so the 3rd record does not compact prematurely.
+    await cache.set('c', '3');
+    const linesAfterOneWrite = (await readFile(cacheFile, 'utf8')).trim().split(/\r?\n/);
+    assert.equal(linesAfterOneWrite.length, 3);
+
+    // 4th record reaches maxEntries * 2 (4) and triggers compaction down to maxEntries (2).
+    await cache.set('d', '4');
+    const linesAfterCompaction = (await readFile(cacheFile, 'utf8')).trim().split(/\r?\n/);
+    assert.equal(linesAfterCompaction.length, 2);
+
+    // Re-initialize after deleting the file clears stale in-memory state.
+    await rm(cacheFile, { force: true });
+    await cache.initialize();
+    assert.equal(cache.size, 0);
+    assert.equal(cache.get('d'), undefined);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

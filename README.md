@@ -324,7 +324,7 @@ mise run start
 
 ```powershell
 npm.cmd run codex:status
-.\scripts\test-request.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-request.ps1
 ```
 
 ## 설정

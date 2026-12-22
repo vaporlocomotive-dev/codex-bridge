@@ -2495,6 +2495,282 @@ test('omits X-Codex-Bridge-* headers on pre-SSE 429 and 503 error responses', as
   runner.customRunTextError = null;
 });
 
+test('maps typed errors with sendError parity on Chat and Responses SSE', async (context) => {
+  const { base, runner } = await startFixture(context);
+  const cases: Array<{ error: Error; code: string; nonStreamStatus: number }> = [
+    {
+      error: new CodexAuthenticationError('Not authenticated'),
+      code: 'service_unavailable',
+      nonStreamStatus: 503,
+    },
+    {
+      error: new ModelUnavailableError('No model available'),
+      code: 'service_unavailable',
+      nonStreamStatus: 503,
+    },
+    {
+      error: new CodexProtocolError('Bad protocol payload', 'generation'),
+      code: 'protocol_error',
+      nonStreamStatus: 502,
+    },
+    {
+      error: new CodexProtocolError('Unauthorized protocol payload', 'generation'),
+      code: 'protocol_error',
+      nonStreamStatus: 502,
+    },
+    {
+      error: new CodexProtocolError('Protocol timed out', 'generation'),
+      code: 'protocol_error',
+      nonStreamStatus: 502,
+    },
+    {
+      error: new CodexUpstreamError('Upstream timed out', 502),
+      code: 'upstream_error',
+      nonStreamStatus: 502,
+    },
+    {
+      error: new CodexCancelledError('Codex turn interrupted'),
+      code: 'request_cancelled',
+      nonStreamStatus: 499,
+    },
+  ];
+
+  for (const entry of cases) {
+    runner.customRunTextError = entry.error;
+
+    const nonStreamRes = await authorizedFetch(base + '/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({
+        stream: false,
+        messages: [{ role: 'user', content: 'CUSTOM_STREAM_ERROR' }],
+      }),
+    });
+    assert.equal(nonStreamRes.status, entry.nonStreamStatus, entry.error.message);
+    const nonStreamBody = (await nonStreamRes.json()) as {
+      error?: { code?: string; param?: null; type?: string };
+    };
+    assert.equal(nonStreamBody.error?.code, entry.code, entry.error.message);
+
+    const chatRes = await authorizedFetch(base + '/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({
+        stream: true,
+        messages: [{ role: 'user', content: 'CUSTOM_STREAM_ERROR' }],
+      }),
+    });
+    const chatFrames = parseDataFrames(await chatRes.text());
+    const chatErr = JSON.parse(chatFrames.at(-1) ?? '{}') as {
+      error?: { code?: string; param?: null; type?: string };
+    };
+    assert.equal(chatErr.error?.code, entry.code, entry.error.message);
+    assert.equal(chatErr.error?.param, null, entry.error.message);
+    assert.equal(chatErr.error?.type, 'codex_bridge_error', entry.error.message);
+
+    const respRes = await authorizedFetch(base + '/v1/responses', {
+      method: 'POST',
+      body: JSON.stringify({
+        stream: true,
+        input: 'CUSTOM_STREAM_ERROR',
+      }),
+    });
+    const respEvents = parseTypedEvents(await respRes.text());
+    assert.deepEqual(respEvents.slice(-2).map((event) => event.type), ['error', 'response.failed']);
+    assert.equal(respEvents.at(-2)?.data.code, entry.code, entry.error.message);
+    assert.equal(respEvents.at(-1)?.data.response.error.code, entry.code, entry.error.message);
+  }
+  runner.customRunTextError = null;
+});
+
+test('returns Connection: close and valid error JSON on unread POST bodies for 401, 403, 415, and saturated 429', async (context) => {
+  const { port } = await startFixture(context, {
+    maxConcurrentGenerations: 2,
+    requestTimeoutMs: 10_000,
+  });
+  const largeChunks = Array.from({ length: 16 }, () => Buffer.from('a'.repeat(16 * 1024)));
+
+  const cases: Array<{
+    label: string;
+    headers: Record<string, string>;
+    expectedStatus: number;
+    expectedCode: string;
+  }> = [
+    {
+      label: '403 forbidden host',
+      headers: {
+        host: 'evil.com:' + port,
+        authorization: 'Bearer local-secret',
+        'content-type': 'application/json',
+        'transfer-encoding': 'chunked',
+      },
+      expectedStatus: 403,
+      expectedCode: 'forbidden_host',
+    },
+    {
+      label: '401 unauthorized',
+      headers: {
+        host: '127.0.0.1:' + port,
+        authorization: 'Bearer wrong-token',
+        'content-type': 'application/json',
+        'transfer-encoding': 'chunked',
+      },
+      expectedStatus: 401,
+      expectedCode: 'invalid_api_key',
+    },
+    {
+      label: '415 unsupported media type',
+      headers: {
+        host: '127.0.0.1:' + port,
+        authorization: 'Bearer local-secret',
+        'content-type': 'text/plain',
+        'transfer-encoding': 'chunked',
+      },
+      expectedStatus: 415,
+      expectedCode: 'unsupported_media_type',
+    },
+  ];
+
+  for (const testCase of cases) {
+    const res = await rawHttpRequest(port, {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: testCase.headers,
+      chunks: largeChunks,
+    });
+    assert.equal(res.status, testCase.expectedStatus, testCase.label);
+    assert.equal(res.headers.connection, 'close', testCase.label);
+    const json = JSON.parse(res.body) as { error: { code: string } };
+    assert.equal(json.error.code, testCase.expectedCode, testCase.label);
+  }
+
+  // Saturate activeBodyReads (maxConcurrentGenerations=2 -> maxConcurrentBodyReads=4)
+  const openRequests: http.ClientRequest[] = [];
+  const opened: Promise<void>[] = [];
+  for (let index = 0; index < 4; index += 1) {
+    opened.push(
+      new Promise<void>((resolve) => {
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/v1/chat/completions',
+          headers: {
+            host: '127.0.0.1:' + port,
+            authorization: 'Bearer local-secret',
+            'content-type': 'application/json',
+            'transfer-encoding': 'chunked',
+          },
+        });
+        req.on('error', () => undefined);
+        req.write('{', () => resolve());
+        openRequests.push(req);
+      }),
+    );
+  }
+  await Promise.all(opened);
+  await new Promise<void>((resolve) => setTimeout(resolve, 25));
+
+  try {
+    const res429 = await rawHttpRequest(port, {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: {
+        host: '127.0.0.1:' + port,
+        authorization: 'Bearer local-secret',
+        'content-type': 'application/json',
+        'transfer-encoding': 'chunked',
+      },
+      chunks: largeChunks,
+    });
+    assert.equal(res429.status, 429);
+    assert.equal(res429.headers.connection, 'close');
+    const json429 = JSON.parse(res429.body) as { error: { code: string } };
+    assert.equal(json429.error.code, 'rate_limit_exceeded');
+  } finally {
+    for (const req of openRequests) {
+      req.destroy();
+    }
+  }
+});
+
+test('shutdownServer closes idle keep-alive sockets even when stopBackend throws', async (context) => {
+  const { port, server } = await startFixture(context);
+  const agent = new http.Agent({ keepAlive: true });
+  context.after(() => agent.destroy());
+
+  let socketClosed!: () => void;
+  const closedPromise = new Promise<void>((resolve) => {
+    socketClosed = resolve;
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: '/health',
+        agent,
+      },
+      (res) => {
+        res.socket?.once('close', socketClosed);
+        res.resume();
+        res.once('end', resolve);
+      },
+    );
+    req.once('error', reject);
+    req.end();
+  });
+
+  const stopFailure = new Error('backend stop failed');
+  await assert.rejects(
+    shutdownServer(
+      server,
+      async () => {
+        throw stopFailure;
+      },
+      250,
+    ),
+    (error: unknown) => error === stopFailure,
+  );
+  await closedPromise;
+  assert.equal(server.listening, false);
+});
+
+test('validates Responses include and stream_options compatibility rules', async (context) => {
+  const { base } = await startFixture(context);
+
+  for (const okBody of [
+    { input: 'Hello', include: null },
+    { input: 'Hello', include: [] },
+    { input: 'Hello', stream_options: null },
+  ]) {
+    const res = await authorizedFetch(base + '/v1/responses', {
+      method: 'POST',
+      body: JSON.stringify(okBody),
+    });
+    assert.equal(res.status, 200, JSON.stringify(okBody));
+  }
+
+  const badInclude = await authorizedFetch(base + '/v1/responses', {
+    method: 'POST',
+    body: JSON.stringify({ input: 'Hello', include: ['reasoning.encrypted_content'] }),
+  });
+  assert.equal(badInclude.status, 400);
+  assert.match(
+    ((await badInclude.json()) as { error: { message: string } }).error.message,
+    /include is not supported/i,
+  );
+
+  const badStreamOptions = await authorizedFetch(base + '/v1/responses', {
+    method: 'POST',
+    body: JSON.stringify({ input: 'Hello', stream_options: { include_usage: true } }),
+  });
+  assert.equal(badStreamOptions.status, 400);
+  assert.match(
+    ((await badStreamOptions.json()) as { error: { message: string } }).error.message,
+    /stream_options is not supported on Responses/i,
+  );
+});
+
 async function startFixture(
   context: TestContext,
   options: {

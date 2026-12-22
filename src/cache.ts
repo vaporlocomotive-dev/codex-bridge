@@ -23,6 +23,9 @@ export class TranslationCache {
   }
 
   async initialize(): Promise<void> {
+    this.values.clear();
+    this.diskEntries = 0;
+    this.needsLeadingNewline = false;
     this.nextCompactAt = this.maxEntries * 2;
     if (!this.persistent) {
       return;

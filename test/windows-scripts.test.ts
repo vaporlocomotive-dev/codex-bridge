@@ -1,12 +1,79 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { loadConfig } from '../src/config.js';
 
 const REPO_ROOT = process.cwd();
+
+function withBridgeEnvironment<T>(
+  cwd: string,
+  values: Record<string, string | undefined>,
+  action: () => T,
+): T {
+  const previousCwd = process.cwd();
+  const saved = new Map<string, string | undefined>();
+  for (const [name, value] of Object.entries(values)) {
+    saved.set(name, process.env[name]);
+    if (value === undefined) {
+      delete process.env[name];
+    } else {
+      process.env[name] = value;
+    }
+  }
+  try {
+    process.chdir(cwd);
+    return action();
+  } finally {
+    process.chdir(previousCwd);
+    for (const [name, value] of saved) {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    }
+  }
+}
+
+function runPowerShellProcess(
+  file: string,
+  args: string[],
+  options: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+  },
+): Promise<{ status: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file, ...args],
+      {
+        ...options,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 120_000,
+      },
+    );
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    child.once('error', reject);
+    child.once('close', (status, signal) => {
+      resolve({ status, signal, stdout, stderr });
+    });
+  });
+}
 
 test(
   'portable start.ps1 handles codex login status stderr without crashing under PowerShell 5.1',
@@ -82,6 +149,7 @@ test(
       {
         env: { ...baseEnv, TEST_MODE: 'logged_out' },
         encoding: 'utf8',
+        timeout: 120_000,
       },
     );
     assert.equal(
@@ -102,6 +170,7 @@ test(
       {
         env: { ...baseEnv, TEST_MODE: 'logged_in_stderr' },
         encoding: 'utf8',
+        timeout: 120_000,
       },
     );
     assert.equal(
@@ -158,7 +227,7 @@ test(
     const astRun = spawnSync(
       'powershell.exe',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', astCheck],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', timeout: 60_000 },
     );
     assert.equal(astRun.status, 0, astRun.stderr || astRun.stdout);
 
@@ -203,7 +272,7 @@ test(
     const commitRun = spawnSync(
       'powershell.exe',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', commitScript],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', timeout: 60_000 },
     );
     assert.equal(
       commitRun.status,
@@ -226,7 +295,7 @@ test(
     const versionRun = spawnSync(
       'powershell.exe',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', versionScript],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', timeout: 60_000 },
     );
     assert.equal(
       versionRun.status,
@@ -264,6 +333,8 @@ test(
 
     const filesToParse = [
       path.join(REPO_ROOT, 'scripts', 'build-release.ps1'),
+      path.join(REPO_ROOT, 'scripts', 'start.ps1'),
+      path.join(REPO_ROOT, 'scripts', 'test-request.ps1'),
       ...toolScripts,
       path.join(REPO_ROOT, 'config.example.ps1'),
     ];
@@ -283,7 +354,7 @@ test(
     const parseRun = spawnSync(
       'powershell.exe',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', parseCommand],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', timeout: 60_000 },
     );
     assert.equal(parseRun.status, 0, parseRun.stderr || parseRun.stdout);
   },
@@ -430,12 +501,71 @@ test(
     const guardRun = spawnSync(
       'powershell.exe',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', guardHarness],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', timeout: 60_000 },
     );
     assert.equal(
       guardRun.status,
       0,
       `build-release.ps1 guard tests failed:\n${guardRun.stdout}\n${guardRun.stderr}`,
+    );
+  },
+);
+
+test(
+  'build-release.ps1 requires Node.js 24 or newer',
+  { skip: process.platform !== 'win32' },
+  async (context) => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-node-version-test-'));
+    context.after(() => rm(tempDir, { recursive: true, force: true }));
+
+    const buildReleaseSource = await readFile(
+      path.join(REPO_ROOT, 'scripts', 'build-release.ps1'),
+      'utf8',
+    );
+    const lines = buildReleaseSource.split(/\r?\n/);
+    const assignmentIndex = lines.findIndex((line) =>
+      line.includes('$nodeVersion = (& node.exe -p "process.versions.node")'),
+    );
+    assert.ok(assignmentIndex >= 0, 'failed to locate Node.js version assignment');
+    const validationEndIndex = lines.findIndex(
+      (line, index) => index > assignmentIndex && line.includes('$nodeArchiveName ='),
+    );
+    assert.ok(validationEndIndex > assignmentIndex, 'failed to locate Node.js validation block end');
+    const validationBlock = lines.slice(assignmentIndex + 1, validationEndIndex).join('\n');
+    assert.match(
+      validationBlock,
+      /Node\.js 24 or newer is required to build a release\. Found: \$nodeVersion/,
+    );
+
+    const script = path.join(tempDir, 'check-node-version.ps1');
+    await writeFile(
+      script,
+      [
+        '$ErrorActionPreference = "Stop"',
+        'function Assert-ReleaseNodeVersion([string]$nodeVersion) {',
+        validationBlock,
+        '}',
+        'Assert-ReleaseNodeVersion "24.0.0"',
+        'Assert-ReleaseNodeVersion "25.1.0"',
+        '$rejected = $false',
+        'try {',
+        '  Assert-ReleaseNodeVersion "22.11.0"',
+        '} catch {',
+        '  if ($_.Exception.Message -match "Node\.js 24 or newer is required to build a release\. Found: 22\.11\.0") { $rejected = $true } else { throw }',
+        '}',
+        'if (-not $rejected) { throw "Expected Node.js 22 release build to be rejected" }',
+      ].join('\n'),
+      'utf8',
+    );
+    const run = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script],
+      { encoding: 'utf8', timeout: 60_000 },
+    );
+    assert.equal(
+      run.status,
+      0,
+      `Node.js major version validation failed:\n${run.stdout}\n${run.stderr}`,
     );
   },
 );
@@ -458,18 +588,24 @@ test(
       );
     }
 
-    const buildReleaseBytes = await readFile(
+    const noBomFiles = [
+      path.join(REPO_ROOT, 'scripts', 'test-request.ps1'),
       path.join(REPO_ROOT, 'scripts', 'build-release.ps1'),
-    );
-    assert.ok(
-      !(
-        buildReleaseBytes.length >= 3 &&
-        buildReleaseBytes[0] === 0xef &&
-        buildReleaseBytes[1] === 0xbb &&
-        buildReleaseBytes[2] === 0xbf
-      ),
-      'scripts/build-release.ps1 must remain UTF-8 without BOM',
-    );
+      path.join(REPO_ROOT, 'scripts', 'start.ps1'),
+      path.join(REPO_ROOT, 'config.example.ps1'),
+    ];
+    for (const file of noBomFiles) {
+      const bytes = await readFile(file);
+      assert.ok(
+        !(
+          bytes.length >= 3 &&
+          bytes[0] === 0xef &&
+          bytes[1] === 0xbb &&
+          bytes[2] === 0xbf
+        ),
+        `${file} must remain UTF-8 without BOM`,
+      );
+    }
 
     const astCheck = [
       '$ErrorActionPreference = "Stop"',
@@ -485,7 +621,7 @@ test(
     const astRun = spawnSync(
       'powershell.exe',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', astCheck],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', timeout: 60_000 },
     );
     assert.equal(astRun.status, 0, astRun.stderr || astRun.stdout);
   },
@@ -574,6 +710,10 @@ test(
         'CODEX_TRANSLATOR_PORT',
         'CODEX_BRIDGE_TOKEN',
         'CODEX_TRANSLATOR_TOKEN',
+        'CODEX_BRIDGE_NO_AUTH',
+        'CODEX_TRANSLATOR_NO_AUTH',
+        'CODEX_BRIDGE_MODEL',
+        'CODEX_TRANSLATOR_MODEL',
       ]) {
         delete env[key];
       }
@@ -597,6 +737,7 @@ test(
           TEST_RESULT_FILE: startResultFile,
         },
         encoding: 'utf8',
+        timeout: 120_000,
       },
     );
     assert.equal(
@@ -657,6 +798,7 @@ test(
           TEST_CLIPBOARD_FILE: clipboardCaptureFile,
         },
         encoding: 'utf8',
+        timeout: 120_000,
       },
     );
     assert.equal(
@@ -681,6 +823,7 @@ test(
           TEST_CLIPBOARD_FILE: clipboardCaptureFile,
         },
         encoding: 'utf8',
+        timeout: 120_000,
       },
     );
     assert.equal(
@@ -690,6 +833,329 @@ test(
     );
     assert.equal(await readFile(clipboardCaptureFile, 'utf8'), relativeToken);
     assert.match(copyRelativeRun.stdout, /http:\/\/localhost:9123\/v1/);
+
+    // 4. Canonical-blank variables shadow legacy values and match loadConfig() defaults.
+    const parityEnv: Record<string, string> = {
+      CODEX_BRIDGE_HOME: '   ',
+      CODEX_TRANSLATOR_HOME: 'legacy-home',
+      CODEX_BRIDGE_DATA_DIR: '   ',
+      CODEX_TRANSLATOR_DATA_DIR: 'legacy-data',
+      CODEX_BRIDGE_HOST: '   ',
+      CODEX_TRANSLATOR_HOST: '0.0.0.0',
+      CODEX_BRIDGE_PORT: '   ',
+      CODEX_TRANSLATOR_PORT: '9123',
+      CODEX_BRIDGE_TOKEN: '   ',
+      CODEX_TRANSLATOR_TOKEN: 'legacy-token',
+      CODEX_BRIDGE_NO_AUTH: '   ',
+      CODEX_TRANSLATOR_NO_AUTH: 'true',
+      CODEX_BRIDGE_MODEL: '   ',
+      CODEX_TRANSLATOR_MODEL: 'legacy-model',
+    };
+    const parityConfig = withBridgeEnvironment(
+      stage,
+      {
+        ...parityEnv,
+        CODEX_BRIDGE_REASONING_EFFORT: undefined,
+        CODEX_TRANSLATOR_REASONING_EFFORT: undefined,
+        CODEX_BRIDGE_TIMEOUT_MS: undefined,
+        CODEX_TRANSLATOR_TIMEOUT_MS: undefined,
+        CODEX_BRIDGE_BODY_LIMIT: undefined,
+        CODEX_TRANSLATOR_BODY_LIMIT: undefined,
+        CODEX_BRIDGE_MAX_TEXT_CHARS: undefined,
+        CODEX_TRANSLATOR_MAX_TEXT_CHARS: undefined,
+        CODEX_BRIDGE_MAX_BATCH_ITEMS: undefined,
+        CODEX_TRANSLATOR_MAX_BATCH_ITEMS: undefined,
+        CODEX_BRIDGE_MAX_CONCURRENCY: undefined,
+        CODEX_TRANSLATOR_MAX_CONCURRENCY: undefined,
+        CODEX_BRIDGE_BATCH_WINDOW_MS: undefined,
+        CODEX_TRANSLATOR_BATCH_WINDOW_MS: undefined,
+        CODEX_BRIDGE_CACHE_MAX_ENTRIES: undefined,
+        CODEX_TRANSLATOR_CACHE_MAX_ENTRIES: undefined,
+        CODEX_BRIDGE_PERSIST_CACHE: undefined,
+        CODEX_TRANSLATOR_PERSIST_CACHE: undefined,
+        CODEX_BRIDGE_SOURCE: undefined,
+        CODEX_TRANSLATOR_SOURCE: undefined,
+        CODEX_BRIDGE_TARGET: undefined,
+        CODEX_TRANSLATOR_TARGET: undefined,
+      },
+      () => loadConfig(),
+    );
+    assert.equal(parityConfig.host, '127.0.0.1');
+    assert.equal(parityConfig.port, 8765);
+    assert.equal(parityConfig.dataDirectory, path.join(stage, 'data'));
+
+    const parityResultFile = path.join(stage, 'parity-result.json');
+    const startParityRun = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', stagedStartPs1],
+      {
+        cwd: otherCwd,
+        env: { ...cleanEnv(), ...parityEnv, TEST_RESULT_FILE: parityResultFile },
+        encoding: 'utf8',
+        timeout: 120_000,
+      },
+    );
+    assert.equal(
+      startParityRun.status,
+      0,
+      `start.ps1 failed on canonical-blank legacy-nonblank env:\n${startParityRun.stdout}\n${startParityRun.stderr}`,
+    );
+    assert.match(
+      startParityRun.stdout,
+      new RegExp(`http://${parityConfig.host.replace(/\./g, '\\.')}:${parityConfig.port}/v1`),
+    );
+    const parityObserved = JSON.parse(await readFile(parityResultFile, 'utf8')) as {
+      cwd: string;
+      home: string;
+    };
+    assert.equal(canonicalLower(parityObserved.cwd), canonicalLower(stage));
+    assert.equal(canonicalLower(parityObserved.home), canonicalLower(stage));
+
+    const copyParityRun = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', copyWrapper],
+      {
+        cwd: otherCwd,
+        env: { ...cleanEnv(), ...parityEnv, TEST_CLIPBOARD_FILE: clipboardCaptureFile },
+        encoding: 'utf8',
+        timeout: 120_000,
+      },
+    );
+    assert.equal(
+      copyParityRun.status,
+      0,
+      `copy-local-token.ps1 failed on canonical-blank legacy-nonblank env:\n${copyParityRun.stdout}\n${copyParityRun.stderr}`,
+    );
+    assert.equal(await readFile(clipboardCaptureFile, 'utf8'), defaultToken);
+    assert.match(
+      copyParityRun.stdout,
+      new RegExp(`http://${parityConfig.host.replace(/\./g, '\\.')}:${parityConfig.port}/v1`),
+    );
+
+    // 5. Drive-relative and root-relative data directories resolve against the root drive.
+    const stageRoot = path.parse(stage).root;
+    const stageDrive = stageRoot.replace(/[\\/]+$/, '').replace(/:$/, '');
+    const driveRelativeRun = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', copyWrapper],
+      {
+        cwd: otherCwd,
+        env: {
+          ...cleanEnv(),
+          CODEX_BRIDGE_DATA_DIR: `${stageDrive}:custom-data`,
+          TEST_CLIPBOARD_FILE: clipboardCaptureFile,
+        },
+        encoding: 'utf8',
+        timeout: 120_000,
+      },
+    );
+    assert.equal(
+      driveRelativeRun.status,
+      0,
+      `copy-local-token.ps1 failed on drive-relative data dir:\n${driveRelativeRun.stdout}\n${driveRelativeRun.stderr}`,
+    );
+    assert.equal(await readFile(clipboardCaptureFile, 'utf8'), relativeToken);
+
+    const rootRelativeDataDir = '\\' + path.relative(stageRoot, relativeDataDir);
+    const rootRelativeRun = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', copyWrapper],
+      {
+        cwd: otherCwd,
+        env: {
+          ...cleanEnv(),
+          CODEX_BRIDGE_DATA_DIR: rootRelativeDataDir,
+          TEST_CLIPBOARD_FILE: clipboardCaptureFile,
+        },
+        encoding: 'utf8',
+        timeout: 120_000,
+      },
+    );
+    assert.equal(
+      rootRelativeRun.status,
+      0,
+      `copy-local-token.ps1 failed on root-relative data dir:\n${rootRelativeRun.stdout}\n${rootRelativeRun.stderr}`,
+    );
+    assert.equal(await readFile(clipboardCaptureFile, 'utf8'), relativeToken);
+  },
+);
+
+test(
+  'scripts/test-request.ps1 runs end-to-end with canonical-blank env vars and relative data dir',
+  { skip: process.platform !== 'win32' },
+  async (context) => {
+    const stage = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-test-request-stage-'));
+    context.after(() => rm(stage, { recursive: true, force: true }));
+
+    const scriptsDir = path.join(stage, 'scripts');
+    await mkdir(scriptsDir, { recursive: true });
+    const stagedTestRequest = path.join(scriptsDir, 'test-request.ps1');
+    await copyFile(
+      path.join(REPO_ROOT, 'scripts', 'test-request.ps1'),
+      stagedTestRequest,
+    );
+    const customDataDir = path.join(stage, 'custom-data');
+    await mkdir(customDataDir, { recursive: true });
+    await mkdir(path.join(stage, 'no-token-data'), { recursive: true });
+    const token = 'test-request-token-0123456789abcdef';
+    await writeFile(path.join(customDataDir, 'token.txt'), token + '\n', 'utf8');
+
+    const bridgeKeys = [
+      'CODEX_BRIDGE_HOME',
+      'CODEX_TRANSLATOR_HOME',
+      'CODEX_BRIDGE_DATA_DIR',
+      'CODEX_TRANSLATOR_DATA_DIR',
+      'CODEX_BRIDGE_HOST',
+      'CODEX_TRANSLATOR_HOST',
+      'CODEX_BRIDGE_PORT',
+      'CODEX_TRANSLATOR_PORT',
+      'CODEX_BRIDGE_TOKEN',
+      'CODEX_TRANSLATOR_TOKEN',
+      'CODEX_BRIDGE_NO_AUTH',
+      'CODEX_TRANSLATOR_NO_AUTH',
+      'CODEX_BRIDGE_MODEL',
+      'CODEX_TRANSLATOR_MODEL',
+      'CODEX_BRIDGE_REASONING_EFFORT',
+      'CODEX_TRANSLATOR_REASONING_EFFORT',
+      'CODEX_BRIDGE_TIMEOUT_MS',
+      'CODEX_TRANSLATOR_TIMEOUT_MS',
+      'CODEX_BRIDGE_BODY_LIMIT',
+      'CODEX_TRANSLATOR_BODY_LIMIT',
+      'CODEX_BRIDGE_MAX_TEXT_CHARS',
+      'CODEX_TRANSLATOR_MAX_TEXT_CHARS',
+      'CODEX_BRIDGE_MAX_BATCH_ITEMS',
+      'CODEX_TRANSLATOR_MAX_BATCH_ITEMS',
+      'CODEX_BRIDGE_MAX_CONCURRENCY',
+      'CODEX_TRANSLATOR_MAX_CONCURRENCY',
+      'CODEX_BRIDGE_BATCH_WINDOW_MS',
+      'CODEX_TRANSLATOR_BATCH_WINDOW_MS',
+      'CODEX_BRIDGE_CACHE_MAX_ENTRIES',
+      'CODEX_TRANSLATOR_CACHE_MAX_ENTRIES',
+      'CODEX_BRIDGE_PERSIST_CACHE',
+      'CODEX_TRANSLATOR_PERSIST_CACHE',
+      'CODEX_BRIDGE_SOURCE',
+      'CODEX_TRANSLATOR_SOURCE',
+      'CODEX_BRIDGE_TARGET',
+      'CODEX_TRANSLATOR_TARGET',
+    ];
+    const cleanEnv = (): NodeJS.ProcessEnv => {
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      for (const key of bridgeKeys) {
+        delete env[key];
+      }
+      return env;
+    };
+    const configValuesFrom = (env: NodeJS.ProcessEnv): Record<string, string | undefined> => {
+      const values: Record<string, string | undefined> = {};
+      for (const key of bridgeKeys) {
+        values[key] = env[key];
+      }
+      return values;
+    };
+
+    const requests: Array<{
+      method: string;
+      url: string;
+      authorization: string | undefined;
+    }> = [];
+    const server = http.createServer((request, response) => {
+      request.on('data', () => undefined);
+      request.once('end', () => {
+        requests.push({
+          method: request.method ?? '',
+          url: request.url ?? '',
+          authorization: request.headers.authorization,
+        });
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        if (request.method === 'GET' && request.url === '/v1/models') {
+          response.end(JSON.stringify({ data: [{ id: 'gpt-5.6-test', is_default: true }] }));
+        } else {
+          response.end(JSON.stringify({ ok: true }));
+        }
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => resolve());
+    });
+    try {
+      const address = server.address();
+      assert.ok(address && typeof address === 'object');
+      const port = address.port;
+
+      const firstEnv: NodeJS.ProcessEnv = {
+        ...cleanEnv(),
+        CODEX_BRIDGE_HOST: '   ',
+        CODEX_TRANSLATOR_HOST: '0.0.0.0',
+        CODEX_BRIDGE_PORT: String(port),
+        CODEX_TRANSLATOR_PORT: '9999',
+        CODEX_BRIDGE_HOME: '   ',
+        CODEX_TRANSLATOR_HOME: 'legacy-home',
+        CODEX_BRIDGE_DATA_DIR: 'custom-data',
+        CODEX_TRANSLATOR_DATA_DIR: 'legacy-data',
+        CODEX_BRIDGE_TOKEN: '   ',
+        CODEX_TRANSLATOR_TOKEN: 'legacy-token-value',
+        CODEX_BRIDGE_NO_AUTH: '   ',
+        CODEX_TRANSLATOR_NO_AUTH: 'true',
+      };
+      const expectedConfig = withBridgeEnvironment(
+        stage,
+        configValuesFrom(firstEnv),
+        () => loadConfig(),
+      );
+      assert.equal(expectedConfig.host, '127.0.0.1');
+      assert.equal(expectedConfig.port, port);
+      assert.equal(expectedConfig.dataDirectory, customDataDir);
+
+      const firstRun = await runPowerShellProcess(stagedTestRequest, [], {
+        cwd: stage,
+        env: firstEnv,
+      });
+      assert.equal(
+        firstRun.status,
+        0,
+        `test-request.ps1 failed on canonical-blank env:\n${firstRun.stdout}\n${firstRun.stderr}`,
+      );
+      assert.match(firstRun.stdout, /Testing model: gpt-5\.6-test/);
+      assert.ok(requests.length >= 4);
+      const firstRequests = requests.slice();
+      for (const recorded of firstRequests) {
+        assert.equal(recorded.authorization, `Bearer ${token}`);
+      }
+      const firstUrls = firstRequests.map((recorded) => recorded.url);
+      assert.ok(firstUrls.includes('/v1/models'));
+      assert.ok(firstUrls.includes('/v1/chat/completions'));
+      assert.ok(firstUrls.includes('/v1/responses'));
+      assert.ok(firstUrls.includes('/translate'));
+
+      const requestCountAfterFirst = requests.length;
+      const secondEnv: NodeJS.ProcessEnv = {
+        ...cleanEnv(),
+        CODEX_BRIDGE_HOST: '   ',
+        CODEX_BRIDGE_PORT: String(port),
+        CODEX_BRIDGE_HOME: '   ',
+        CODEX_BRIDGE_DATA_DIR: 'no-token-data',
+        CODEX_BRIDGE_TOKEN: '   ',
+        CODEX_TRANSLATOR_TOKEN: 'legacy-token-value',
+        CODEX_BRIDGE_NO_AUTH: '  TRUE  ',
+      };
+      const secondRun = await runPowerShellProcess(stagedTestRequest, [], {
+        cwd: stage,
+        env: secondEnv,
+      });
+      assert.equal(
+        secondRun.status,
+        0,
+        `test-request.ps1 failed with whitespace NO_AUTH:\n${secondRun.stdout}\n${secondRun.stderr}`,
+      );
+      const secondRequests = requests.slice(requestCountAfterFirst);
+      assert.ok(secondRequests.length >= 4);
+      for (const recorded of secondRequests) {
+        assert.equal(recorded.authorization, undefined);
+      }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   },
 );
 
@@ -743,7 +1209,7 @@ test(
     const manifestRun = spawnSync(
       'powershell.exe',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', manifestScript],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', timeout: 60_000 },
     );
     assert.equal(
       manifestRun.status,

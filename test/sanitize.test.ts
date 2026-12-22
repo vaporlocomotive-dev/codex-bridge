@@ -131,3 +131,31 @@ test('redacts spaced Windows and UNC paths without swallowing prose and stays li
     assert.ok(elapsedMs < 500, 'Expected linear-time path sanitization, took ' + elapsedMs + 'ms');
   }
 });
+
+test('redacts spaced POSIX paths and file URLs without swallowing trailing prose', () => {
+  assert.equal(
+    sanitizePublicErrorMessage(
+      new Error('Failed reading /Users/John Doe/Documents/token.txt because policy'),
+    ),
+    'Failed reading [path] because policy',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('file:///home/Jane Roe/.ssh/id_rsa failed')),
+    '[path] failed',
+  );
+
+  const hostileInputs = [
+    '/Users/' + 'a b '.repeat(25_000),
+    '/Users/a b '.repeat(10_000),
+  ];
+  for (const hostile of hostileInputs) {
+    const startedAt = performance.now();
+    const result = sanitizePublicErrorMessage(new Error(hostile));
+    const elapsedMs = performance.now() - startedAt;
+    assert.ok(result.length > 0);
+    assert.ok(
+      elapsedMs < 250,
+      'Expected linear-time POSIX path sanitization, took ' + elapsedMs + 'ms',
+    );
+  }
+});

@@ -540,6 +540,18 @@ function normalizeMessage(
       throw new InputError(field + '.annotations must be an array or null');
     }
   } else {
+    if (raw.tool_calls !== undefined && raw.tool_calls !== null) {
+      throw new InputError(field + '.tool_calls is not supported');
+    }
+    if (raw.function_call !== undefined && raw.function_call !== null) {
+      throw new InputError(field + '.function_call is not supported');
+    }
+    if (raw.audio !== undefined && raw.audio !== null) {
+      throw new InputError(field + '.audio is not supported');
+    }
+    if (raw.refusal !== undefined && raw.refusal !== null) {
+      throw new InputError(field + '.refusal is not supported');
+    }
     if (raw.id !== undefined && raw.id !== null && typeof raw.id !== 'string') {
       throw new InputError(field + '.id must be a string or null');
     }

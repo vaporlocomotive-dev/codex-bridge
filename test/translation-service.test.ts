@@ -322,6 +322,32 @@ test('rejects oversized translation metadata and oversized structured model outp
   );
 });
 
+test('counts decoded output rather than JSON-escaped envelope length against the output limit', async (context) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-escape-limit-test-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const config = { ...testConfig(directory), maxTextChars: 50 };
+  const cache = new TranslationCache(config.cacheFile, 100);
+  await cache.initialize();
+  const runner = new FakeRunner();
+  const service = new TranslationService(config, runner, cache);
+
+  const escapedTranslation = '\u0001'.repeat(100) + '"'.repeat(10);
+  const rawEscaped = JSON.stringify({ translations: [escapedTranslation] });
+  assert.ok(
+    rawEscaped.length > 528,
+    'escaped JSON must exceed the old 2x raw envelope cap',
+  );
+  runner.runStructured = async () => rawEscaped;
+  const result = await service.translate({ text: 'ok', source: 'en', target: 'ko' });
+  assert.equal(result.translations[0], escapedTranslation);
+
+  runner.runStructured = async () => JSON.stringify({ translations: ['x'.repeat(1000)] });
+  await assert.rejects(
+    service.translate({ text: 'other' }),
+    /exceeded the configured safety limit/i,
+  );
+});
+
 test('preserves new cache writes after recovering from a truncated final line', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-cache-trunc-test-'));
   const cacheFile = path.join(directory, 'translations.jsonl');
@@ -400,6 +426,179 @@ class BlockingTranslationRunner extends FakeRunner {
     return super.runStructured(prompt, schema, selection);
   }
 }
+
+class BlockingModelRunner extends FakeRunner {
+  readonly blockedStarted = deferred<void>();
+  active = 0;
+  maxActive = 0;
+  released = false;
+  private readonly releasePromise: Promise<void>;
+  private resolveRelease!: () => void;
+
+  constructor(private readonly blockedRuntimeModel: string) {
+    super();
+    this.releasePromise = new Promise<void>((resolve) => {
+      this.resolveRelease = resolve;
+    });
+  }
+
+  release(): void {
+    this.released = true;
+    this.resolveRelease();
+  }
+
+  override async runStructured(
+    prompt: string,
+    schema: object,
+    selection: CodexModelSelection,
+  ): Promise<string> {
+    this.active += 1;
+    this.maxActive = Math.max(this.maxActive, this.active);
+    try {
+      if (selection.model === this.blockedRuntimeModel && !this.released) {
+        this.blockedStarted.resolve();
+        await this.releasePromise;
+      }
+      return await super.runStructured(prompt, schema, selection);
+    } finally {
+      this.active -= 1;
+    }
+  }
+}
+
+class GatedModelRunner extends FakeRunner {
+  active = 0;
+  maxActive = 0;
+  readonly gates: Array<ReturnType<typeof deferred<void>>> = [];
+
+  override async runStructured(
+    prompt: string,
+    schema: object,
+    selection: CodexModelSelection,
+  ): Promise<string> {
+    this.active += 1;
+    this.maxActive = Math.max(this.maxActive, this.active);
+    const gate = deferred<void>();
+    this.gates.push(gate);
+    try {
+      await gate.promise;
+      return await super.runStructured(prompt, schema, selection);
+    } finally {
+      this.active -= 1;
+    }
+  }
+}
+
+class SharedRuntimeModelRunner extends FakeRunner {
+  override async resolveModel(requested?: string): Promise<CodexModel> {
+    if (requested === 'gpt-5.6-public-a' || requested === 'gpt-5.6-public-b') {
+      return {
+        id: requested,
+        model: 'gpt-5.6-shared-runtime',
+        displayName: requested,
+        isDefault: false,
+        defaultReasoningEffort: 'low',
+        supportedReasoningEfforts: [{ reasoningEffort: 'low' }],
+        inputModalities: ['text'],
+      };
+    }
+    return super.resolveModel(requested);
+  }
+}
+
+test('does not block another model behind a stalled translation batch', async (context) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-model-concurrency-test-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const config = { ...testConfig(directory), maxConcurrentGenerations: 2, batchWindowMs: 1 };
+  const cache = new TranslationCache(config.cacheFile, 100);
+  await cache.initialize();
+  const runner = new BlockingModelRunner('gpt-5.6-sol');
+  const service = new TranslationService(config, runner, cache);
+
+  const solPromise = service.translate({ text: 'Sol text', model: 'gpt-5.6-sol' });
+  await withTimeout(runner.blockedStarted.promise, 'blocked sol batch did not start');
+  const terra = await withTimeout(
+    service.translate({ text: 'Terra text', model: 'gpt-5.6-terra' }),
+    'terra translation waited behind the blocked sol batch',
+  );
+  assert.equal(terra.translations[0], '번역:Terra text');
+  assert.equal(terra.model, 'gpt-5.6-terra');
+  assert.equal(runner.released, false);
+  assert.equal(runner.maxActive, 2);
+  runner.release();
+  const sol = await withTimeout(solPromise, 'sol translation did not finish after release');
+  assert.equal(sol.translations[0], '번역:Sol text');
+  assert.equal(sol.model, 'gpt-5.6-sol');
+});
+
+test('bounds concurrent model flushes by maxConcurrentGenerations', async (context) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-flush-bound-test-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const config = { ...testConfig(directory), maxConcurrentGenerations: 2, batchWindowMs: 1 };
+  const cache = new TranslationCache(config.cacheFile, 100);
+  await cache.initialize();
+  const runner = new GatedModelRunner();
+  const service = new TranslationService(config, runner, cache);
+
+  const pending = [
+    service.translate({ text: 'Alpha', model: 'gpt-5.6-sol' }),
+    service.translate({ text: 'Beta', model: 'gpt-5.6-terra' }),
+    service.translate({ text: 'Gamma', model: 'gpt-5.6-luna' }),
+  ];
+  await eventually(() => runner.gates.length >= 2);
+  await new Promise<void>((resolve) => setTimeout(resolve, 25));
+  assert.equal(runner.gates.length, 2);
+  assert.equal(runner.maxActive, 2);
+  runner.gates[0]?.resolve();
+  await eventually(() => runner.gates.length >= 3);
+  assert.equal(runner.maxActive, 2);
+  for (const gate of runner.gates) {
+    gate.resolve();
+  }
+  const results = await withTimeout(Promise.all(pending), 'translations did not finish');
+  assert.deepEqual(
+    results.map((result) => result.translations[0]).sort(),
+    ['번역:Alpha', '번역:Beta', '번역:Gamma'],
+  );
+  assert.equal(runner.calls.length, 3);
+});
+
+test('separates batches for distinct public model IDs sharing one runtime model', async (context) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-shared-runtime-test-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const config = { ...testConfig(directory), maxConcurrentGenerations: 2, batchWindowMs: 1 };
+  const cache = new TranslationCache(config.cacheFile, 100);
+  await cache.initialize();
+  const runner = new SharedRuntimeModelRunner();
+  const service = new TranslationService(config, runner, cache);
+
+  const [alpha, beta] = await withTimeout(
+    Promise.all([
+      service.translate({
+        text: 'Alpha',
+        model: 'gpt-5.6-public-a',
+        source: 'en',
+        target: 'ko',
+      }),
+      service.translate({
+        text: 'Beta',
+        model: 'gpt-5.6-public-b',
+        source: 'en',
+        target: 'ko',
+      }),
+    ]),
+    'shared runtime model translations did not finish',
+  );
+  assert.equal(alpha.model, 'gpt-5.6-public-a');
+  assert.equal(beta.model, 'gpt-5.6-public-b');
+  assert.equal(runner.calls.length, 2);
+  assert.ok(
+    runner.calls.some((call) => call.prompt.includes('Alpha') && !call.prompt.includes('Beta')),
+  );
+  assert.ok(
+    runner.calls.some((call) => call.prompt.includes('Beta') && !call.prompt.includes('Alpha')),
+  );
+});
 
 test('deduplicates repeated texts within a single translation request', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-dedupe-test-'));
@@ -569,6 +768,22 @@ async function eventually(predicate: () => boolean): Promise<void> {
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
   assert.fail('Condition was not met before the test deadline');
+}
+
+async function withTimeout<T>(promise: Promise<T>, message: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), 5_000);
+      }),
+    ]);
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 function testConfig(directory: string): AppConfig {

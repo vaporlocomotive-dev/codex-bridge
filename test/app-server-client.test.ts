@@ -2056,6 +2056,96 @@ test('attachRedactedStderrLogger never leaks secrets straddling the 8192-char ov
   assert.equal(logs.includes('[codex] [truncated]'), true);
 });
 
+test('unsubscribes late thread/start responses after RPC timeout and clears handlers on stop', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const selected = normalizeGpt56Models(RAW_MODELS)[0];
+  assert.ok(selected);
+  const model = selected as CodexModel;
+
+  const sent: Array<{ id?: number; method?: string; params?: Record<string, unknown> }> = [];
+  const client = new CodexAppServerClient(clientConfig(), () => undefined);
+  client.resolveModel = async () => model;
+  const stubChild = {
+    killed: false,
+    stdin: {
+      writable: true,
+      write(chunk: string) {
+        sent.push(
+          JSON.parse(chunk) as { id?: number; method?: string; params?: Record<string, unknown> },
+        );
+        return true;
+      },
+      end() {},
+    },
+    kill() {
+      this.killed = true;
+    },
+  };
+  const harness = client as unknown as {
+    child: unknown;
+    lateResultHandlers: Map<number, { handler: (result: unknown) => void; timer: NodeJS.Timeout }>;
+    handleLine(line: string): void;
+  };
+  harness.child = stubChild;
+
+  // 1) Late thread/start response after timeout triggers thread/unsubscribe and clears handler.
+  const firstRun = client.runText('Hello', { id: model.id, model: model.model });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  const firstThreadStart = sent.find((msg) => msg.method === 'thread/start');
+  assert.ok(firstThreadStart && typeof firstThreadStart.id === 'number');
+
+  t.mock.timers.tick(20_000);
+  await assert.rejects(
+    firstRun,
+    (error: unknown) =>
+      error instanceof CodexRequestTimeoutError && /thread\/start/.test(error.message),
+  );
+  assert.equal(harness.lateResultHandlers.size, 1);
+
+  harness.handleLine(
+    JSON.stringify({
+      id: firstThreadStart.id,
+      result: { thread: { id: 'thread-late-timeout' } },
+    }),
+  );
+  assert.equal(harness.lateResultHandlers.size, 0);
+  const unsubscribe = sent.find((msg) => msg.method === 'thread/unsubscribe');
+  assert.deepEqual(unsubscribe?.params, { threadId: 'thread-late-timeout' });
+
+  // 2) stop() clears pending late-result handlers without leaking timers or sending unsubscribe.
+  const sentBeforeSecond = sent.length;
+  const secondRun = client.runText('Hello again', { id: model.id, model: model.model });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  const secondThreadStart = sent
+    .slice(sentBeforeSecond)
+    .find((msg) => msg.method === 'thread/start');
+  assert.ok(secondThreadStart && typeof secondThreadStart.id === 'number');
+
+  t.mock.timers.tick(20_000);
+  await assert.rejects(
+    secondRun,
+    (error: unknown) =>
+      error instanceof CodexRequestTimeoutError && /thread\/start/.test(error.message),
+  );
+  assert.equal(harness.lateResultHandlers.size, 1);
+
+  await client.stop();
+  assert.equal(harness.lateResultHandlers.size, 0);
+
+  const sentBeforeLateAfterStop = sent.length;
+  harness.handleLine(
+    JSON.stringify({
+      id: secondThreadStart.id,
+      result: { thread: { id: 'thread-after-stop' } },
+    }),
+  );
+  assert.equal(sent.length, sentBeforeLateAfterStop);
+});
+
 function isProcessAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);

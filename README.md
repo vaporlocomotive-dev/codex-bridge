@@ -335,6 +335,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-request.p
 
 | 변수 | 기본값 | 설명 |
 | --- | --- | --- |
+| `CODEX_BRIDGE_HOME` | 현재 작업 디렉터리 | 기본 root 경로; 상대 `CODEX_BRIDGE_DATA_DIR`의 기준 |
+| `CODEX_BRIDGE_DATA_DIR` | `<HOME>/data` | token·cache·runtime 저장 경로; 상대 경로는 `CODEX_BRIDGE_HOME` 기준 |
 | `CODEX_BRIDGE_HOST` | `127.0.0.1` | loopback만 허용 |
 | `CODEX_BRIDGE_PORT` | `8765` | HTTP 포트 |
 | `CODEX_BRIDGE_MODEL` | 계정 기본값 | 기본 GPT-5.6 모델 |
@@ -346,6 +348,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-request.p
 | `CODEX_BRIDGE_TOKEN` | 자동 생성 | 고정 로컬 bearer token |
 | `CODEX_BRIDGE_NO_AUTH` | `false` | 로컬 token 검사 비활성화 |
 | `CODEX_BRIDGE_PERSIST_CACHE` | `true` | `/translate` cache 지속 여부 |
+
+불리언 환경 변수는 `1`/`true`/`yes`/`on` 또는 `0`/`false`/`no`/`off`(대소문자 무시)만 허용하며, 그 외의 값은 시작 시 오류로 거부합니다.
 
 v0.1의 `CODEX_TRANSLATOR_*` 변수는 호환용 fallback으로 계속 지원됩니다. 두 이름이 모두 있으면 `CODEX_BRIDGE_*`가 우선합니다. 기본 모델 별칭도 새 `codex-bridge`와 기존 `codex-translator`를 모두 지원합니다.
 

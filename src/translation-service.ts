@@ -32,7 +32,7 @@ interface QueueEntry<T> {
 class MicroBatcher<T> {
   private pending: Array<QueueEntry<T>> = [];
   private timer: NodeJS.Timeout | null = null;
-  private flushing = false;
+  private readonly activeKeys = new Set<string>();
 
   constructor(
     private readonly maxItems: number,
@@ -41,6 +41,7 @@ class MicroBatcher<T> {
     private readonly processBatch: (items: T[]) => Promise<string[]>,
     private readonly maxBatchChars = Number.POSITIVE_INFINITY,
     private readonly estimateItemChars: (item: T) => number = () => 0,
+    private readonly maxConcurrentFlushes = 1,
   ) {}
 
   enqueueMany(items: T[]): Promise<string>[] {
@@ -65,50 +66,80 @@ class MicroBatcher<T> {
   }
 
   private schedule(immediate = false): void {
-    if (this.timer || this.flushing || this.pending.length === 0) {
+    if (this.pending.length === 0) {
       return;
     }
-    const delay =
-      immediate || this.pending.length >= this.maxItems || this.pendingReachesCharLimit()
-        ? 0
-        : this.windowMs;
+    if (this.activeKeys.size >= this.maxConcurrentFlushes) {
+      return;
+    }
+    if (this.eligibleKeys().length === 0) {
+      return;
+    }
+    const flushImmediately = immediate || this.eligibleBucketReachesLimit();
+    if (this.timer) {
+      if (!flushImmediately) {
+        return;
+      }
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    const delay = flushImmediately ? 0 : this.windowMs;
     this.timer = setTimeout(() => {
       this.timer = null;
-      void this.flush();
+      this.flush();
     }, delay);
   }
 
-  private pendingReachesCharLimit(): boolean {
-    if (!Number.isFinite(this.maxBatchChars)) {
-      return false;
-    }
-    let totalChars = 0;
+  private eligibleBucketReachesLimit(): boolean {
+    const checkChars = Number.isFinite(this.maxBatchChars);
+    const counts = new Map<string, number>();
+    const totals = new Map<string, number>();
     for (const entry of this.pending) {
-      totalChars += this.estimateItemChars(entry.item);
-      if (totalChars >= this.maxBatchChars) {
+      const key = this.batchKey(entry.item);
+      if (this.activeKeys.has(key)) {
+        continue;
+      }
+      const nextCount = (counts.get(key) ?? 0) + 1;
+      if (nextCount >= this.maxItems) {
         return true;
+      }
+      counts.set(key, nextCount);
+      if (checkChars) {
+        const nextTotal = (totals.get(key) ?? 0) + this.estimateItemChars(entry.item);
+        if (nextTotal >= this.maxBatchChars) {
+          return true;
+        }
+        totals.set(key, nextTotal);
       }
     }
     return false;
   }
 
-  private async flush(): Promise<void> {
-    if (this.flushing || this.pending.length === 0) {
-      return;
+  private eligibleKeys(): string[] {
+    const keys: string[] = [];
+    const seen = new Set<string>();
+    for (const entry of this.pending) {
+      const key = this.batchKey(entry.item);
+      if (this.activeKeys.has(key) || seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      keys.push(key);
     }
-    this.flushing = true;
-    const first = this.pending[0];
-    if (!first) {
-      this.flushing = false;
-      return;
-    }
-    const key = this.batchKey(first.item);
+    return keys;
+  }
+
+  private takeBatch(key: string): Array<QueueEntry<T>> {
     const entries: Array<QueueEntry<T>> = [];
     const remaining: Array<QueueEntry<T>> = [];
     let batchChars = 0;
     let bucketFull = false;
     for (const entry of this.pending) {
-      if (bucketFull || this.batchKey(entry.item) !== key) {
+      if (this.batchKey(entry.item) !== key) {
+        remaining.push(entry);
+        continue;
+      }
+      if (bucketFull) {
         remaining.push(entry);
         continue;
       }
@@ -127,6 +158,28 @@ class MicroBatcher<T> {
       batchChars += nextChars;
     }
     this.pending = remaining;
+    return entries;
+  }
+
+  private flush(): void {
+    while (this.activeKeys.size < this.maxConcurrentFlushes) {
+      const key = this.eligibleKeys()[0];
+      if (key === undefined) {
+        return;
+      }
+      const entries = this.takeBatch(key);
+      if (entries.length === 0) {
+        return;
+      }
+      this.activeKeys.add(key);
+      void this.processEntries(key, entries);
+    }
+  }
+
+  private async processEntries(
+    key: string,
+    entries: Array<QueueEntry<T>>,
+  ): Promise<void> {
     try {
       const results = await this.processBatch(entries.map((entry) => entry.item));
       if (results.length !== entries.length) {
@@ -137,7 +190,7 @@ class MicroBatcher<T> {
       const normalized = error instanceof Error ? error : new Error(String(error));
       entries.forEach((entry) => entry.reject(normalized));
     } finally {
-      this.flushing = false;
+      this.activeKeys.delete(key);
       if (this.pending.length > 0) {
         this.schedule(true);
       }
@@ -157,10 +210,11 @@ export class TranslationService {
     this.translationBatcher = new MicroBatcher(
       config.maxBatchItems,
       config.batchWindowMs,
-      (item) => item.runtimeModel,
+      (item) => item.model + '\0' + item.runtimeModel,
       (items) => this.processTranslationBatch(items),
       Math.max(config.maxTextChars * 2, 24_000),
       estimateTranslationItemChars,
+      Math.max(1, config.maxConcurrentGenerations),
     );
   }
 
@@ -299,11 +353,16 @@ export class TranslationService {
       );
       const batchInputChars = items.reduce((sum, item) => sum + item.text.length, 0);
       const maxOutputChars = Math.max(this.config.maxTextChars * 4, batchInputChars * 4 + 256);
-      if (response.length > maxOutputChars) {
+      const maxRawJsonChars = Math.max(maxOutputChars * 6 + 1024, batchInputChars * 6 + 512);
+      if (response.length > maxRawJsonChars) {
         throw new Error('Codex output exceeded the configured safety limit');
       }
       const parsed = parseObject(response);
       const outputs = validateStringArray(parsed.translations, items.length, 'translations');
+      const totalDecodedChars = outputs.reduce((sum, entry) => sum + entry.length, 0);
+      if (totalDecodedChars > maxOutputChars) {
+        throw new Error('Codex output exceeded the configured safety limit');
+      }
       return outputs.map((output, index) =>
         restorePlaceholders(output, items[index]?.placeholders ?? []),
       );

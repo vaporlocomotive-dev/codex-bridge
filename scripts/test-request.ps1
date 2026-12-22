@@ -1,4 +1,7 @@
 $ErrorActionPreference = "Stop"
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+} catch {}
 
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
@@ -66,14 +69,21 @@ if (-not $token -and (Test-Path -LiteralPath $tokenPath -PathType Leaf)) {
     }
 }
 
+$noAuth = (Get-EnvValue "CODEX_BRIDGE_NO_AUTH" "CODEX_TRANSLATOR_NO_AUTH" "false").ToLowerInvariant()
+$noAuthEnabled = $false
+if ($noAuth -in @("1", "true", "yes", "on")) {
+    $noAuthEnabled = $true
+} elseif ($noAuth -in @("0", "false", "no", "off")) {
+    $noAuthEnabled = $false
+} else {
+    throw "CODEX_BRIDGE_NO_AUTH must be a boolean"
+}
+
 $headers = @{}
 if ($token) {
     $headers.Authorization = "Bearer $token"
-} else {
-    $noAuth = (Get-EnvValue "CODEX_BRIDGE_NO_AUTH" "CODEX_TRANSLATOR_NO_AUTH" "false").ToLowerInvariant()
-    if ($noAuth -notin @("1", "true", "yes", "on")) {
-        throw "No local bearer token was found. Start Codex Bridge once before running this test."
-    }
+} elseif (-not $noAuthEnabled) {
+    throw "No local bearer token was found. Start Codex Bridge once before running this test."
 }
 
 $baseUri = "http://$($uriHost):$port"
@@ -99,21 +109,24 @@ function Invoke-JsonPost([string]$Path, [hashtable]$Payload) {
 }
 
 Write-Host "Chat Completions:"
-Invoke-JsonPost "/v1/chat/completions" @{
+$result = Invoke-JsonPost "/v1/chat/completions" @{
     model = $model
     messages = @(@{ role = "user"; content = "Reply with exactly: bridge-ok" })
 }
+Write-Host ($result | ConvertTo-Json -Depth 10)
 
 Write-Host "Responses:"
-Invoke-JsonPost "/v1/responses" @{
+$result = Invoke-JsonPost "/v1/responses" @{
     model = $model
     input = "Reply with exactly: responses-ok"
 }
+Write-Host ($result | ConvertTo-Json -Depth 10)
 
 Write-Host "Optional translation helper:"
-Invoke-JsonPost "/translate" @{
+$result = Invoke-JsonPost "/translate" @{
     model = $model
     text = "Hello."
     source = "en"
     target = "ko"
 }
+Write-Host ($result | ConvertTo-Json -Depth 10)

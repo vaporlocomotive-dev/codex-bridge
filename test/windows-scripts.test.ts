@@ -1066,9 +1066,28 @@ test(
           url: request.url ?? '',
           authorization: request.headers.authorization,
         });
-        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         if (request.method === 'GET' && request.url === '/v1/models') {
           response.end(JSON.stringify({ data: [{ id: 'gpt-5.6-test', is_default: true }] }));
+        } else if (request.method === 'POST' && request.url === '/v1/chat/completions') {
+          response.end(
+            JSON.stringify({
+              id: 'chatcmpl-test',
+              choices: [
+                {
+                  index: 0,
+                  message: { role: 'assistant', content: 'bridge-ok' },
+                  finish_reason: 'stop',
+                },
+              ],
+            }),
+          );
+        } else if (request.method === 'POST' && request.url === '/v1/responses') {
+          response.end(JSON.stringify({ id: 'resp_test', output_text: 'responses-ok' }));
+        } else if (request.method === 'POST' && request.url === '/translate') {
+          response.end(
+            JSON.stringify({ translation: '안녕하세요.', translations: ['안녕하세요.'] }),
+          );
         } else {
           response.end(JSON.stringify({ ok: true }));
         }
@@ -1117,6 +1136,32 @@ test(
         `test-request.ps1 failed on canonical-blank env:\n${firstRun.stdout}\n${firstRun.stderr}`,
       );
       assert.match(firstRun.stdout, /Testing model: gpt-5\.6-test/);
+      assert.ok(firstRun.stdout.includes('bridge-ok'), 'chat response content was dropped from stdout');
+      assert.ok(
+        firstRun.stdout.includes('responses-ok'),
+        'responses output_text was dropped from stdout',
+      );
+      assert.ok(
+        firstRun.stdout.includes('안녕하세요.'),
+        'translation field was dropped from stdout',
+      );
+      assert.match(firstRun.stdout, /"output_text"/);
+      assert.match(firstRun.stdout, /"translation"/);
+      const chatHeaderIndex = firstRun.stdout.indexOf('Chat Completions:');
+      const chatBodyIndex = firstRun.stdout.indexOf('bridge-ok');
+      const responsesHeaderIndex = firstRun.stdout.indexOf('Responses:');
+      const responsesBodyIndex = firstRun.stdout.indexOf('responses-ok');
+      const translationHeaderIndex = firstRun.stdout.indexOf('Optional translation helper:');
+      const translationBodyIndex = firstRun.stdout.indexOf('안녕하세요.');
+      assert.ok(
+        chatHeaderIndex >= 0 &&
+          chatHeaderIndex < chatBodyIndex &&
+          chatBodyIndex < responsesHeaderIndex &&
+          responsesHeaderIndex < responsesBodyIndex &&
+          responsesBodyIndex < translationHeaderIndex &&
+          translationHeaderIndex < translationBodyIndex,
+        `responses were not printed under their headers:\n${firstRun.stdout}`,
+      );
       assert.ok(requests.length >= 4);
       const firstRequests = requests.slice();
       for (const recorded of firstRequests) {
@@ -1153,9 +1198,171 @@ test(
       for (const recorded of secondRequests) {
         assert.equal(recorded.authorization, undefined);
       }
+
+      const requestCountBeforeInvalid = requests.length;
+      const invalidRun = await runPowerShellProcess(stagedTestRequest, [], {
+        cwd: stage,
+        env: {
+          ...cleanEnv(),
+          CODEX_BRIDGE_HOST: '   ',
+          CODEX_BRIDGE_PORT: String(port),
+          CODEX_BRIDGE_HOME: '   ',
+          CODEX_BRIDGE_DATA_DIR: 'no-token-data',
+          CODEX_BRIDGE_TOKEN: '   ',
+          CODEX_TRANSLATOR_TOKEN: 'legacy-token-value',
+          CODEX_BRIDGE_NO_AUTH: 'treu',
+        },
+      });
+      assert.notEqual(
+        invalidRun.status,
+        0,
+        `test-request.ps1 unexpectedly accepted invalid NO_AUTH:\n${invalidRun.stdout}\n${invalidRun.stderr}`,
+      );
+      assert.match(
+        `${invalidRun.stdout}\n${invalidRun.stderr}`,
+        /CODEX_BRIDGE_NO_AUTH must be a boolean/,
+      );
+      assert.equal(requests.length, requestCountBeforeInvalid);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  },
+);
+
+test(
+  'portable start.ps1 and copy-local-token.ps1 work from a path with spaces, parentheses, brackets, and Korean characters',
+  { skip: process.platform !== 'win32' },
+  async (context) => {
+    const parent = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-special-path-test-'));
+    context.after(() => rm(parent, { recursive: true, force: true }));
+
+    const stage = path.join(parent, '테스트 (Codex) [v2]');
+    const toolsDir = path.join(stage, 'tools');
+    const runtimeDir = path.join(stage, 'runtime');
+    const codexBinDir = path.join(stage, 'app', 'node_modules', '@openai', 'codex', 'bin');
+    const distSrcDir = path.join(stage, 'app', 'dist', 'src');
+    const dataDir = path.join(stage, 'data');
+    const otherCwd = path.join(parent, 'cwd');
+
+    await mkdir(toolsDir, { recursive: true });
+    await mkdir(runtimeDir, { recursive: true });
+    await mkdir(codexBinDir, { recursive: true });
+    await mkdir(distSrcDir, { recursive: true });
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(otherCwd, { recursive: true });
+
+    const stagedStartPs1 = path.join(toolsDir, 'start.ps1');
+    const stagedCopyPs1 = path.join(toolsDir, 'copy-local-token.ps1');
+    await copyFile(
+      path.join(REPO_ROOT, 'packaging', 'windows', 'tools', 'start.ps1'),
+      stagedStartPs1,
+    );
+    await copyFile(
+      path.join(REPO_ROOT, 'packaging', 'windows', 'tools', 'copy-local-token.ps1'),
+      stagedCopyPs1,
+    );
+    await copyFile(process.execPath, path.join(runtimeDir, 'node.exe'));
+    await writeFile(
+      path.join(stage, 'app', 'package.json'),
+      JSON.stringify({ name: 'codex-bridge-special-path-test', private: true, type: 'module' }),
+      'utf8',
+    );
+    await writeFile(path.join(codexBinDir, 'codex.js'), 'process.exit(0);\n', 'utf8');
+    await writeFile(
+      path.join(distSrcDir, 'main.js'),
+      [
+        "import { writeFileSync } from 'node:fs';",
+        "writeFileSync(process.env.TEST_MAIN_MARKER, JSON.stringify({ cwd: process.cwd() }), 'utf8');",
+      ].join('\n'),
+      'utf8',
+    );
+
+    const token = 'special-path-token-0123456789abcdef';
+    await writeFile(path.join(dataDir, 'token.txt'), `${token}\n`, 'utf8');
+
+    const cleanEnv = (): NodeJS.ProcessEnv => {
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      for (const key of [
+        'CODEX_BRIDGE_HOME',
+        'CODEX_TRANSLATOR_HOME',
+        'CODEX_BRIDGE_DATA_DIR',
+        'CODEX_TRANSLATOR_DATA_DIR',
+        'CODEX_BRIDGE_HOST',
+        'CODEX_TRANSLATOR_HOST',
+        'CODEX_BRIDGE_PORT',
+        'CODEX_TRANSLATOR_PORT',
+        'CODEX_BRIDGE_TOKEN',
+        'CODEX_TRANSLATOR_TOKEN',
+        'CODEX_BRIDGE_NO_AUTH',
+        'CODEX_TRANSLATOR_NO_AUTH',
+      ]) {
+        delete env[key];
+      }
+      return env;
+    };
+
+    const mainMarker = path.join(parent, 'main-started.json');
+    const startRun = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', stagedStartPs1],
+      {
+        cwd: otherCwd,
+        env: { ...cleanEnv(), TEST_MAIN_MARKER: mainMarker },
+        encoding: 'utf8',
+        timeout: 120_000,
+      },
+    );
+    assert.equal(
+      startRun.status,
+      0,
+      `start.ps1 failed from a special-character path:\n${startRun.stdout}\n${startRun.stderr}`,
+    );
+    assert.match(startRun.stdout, /http:\/\/127\.0\.0\.1:8765\/v1/);
+    const marker = JSON.parse(await readFile(mainMarker, 'utf8')) as { cwd: string };
+    assert.equal(
+      realpathSync.native(marker.cwd).toLowerCase(),
+      realpathSync.native(stage).toLowerCase(),
+    );
+
+    const copyWrapper = path.join(parent, 'run-copy-local-token.ps1');
+    const clipboardFile = path.join(parent, 'clipboard.txt');
+    const escapedCopyPs1 = stagedCopyPs1.replace(/'/g, "''");
+    await writeFile(
+      copyWrapper,
+      '\uFEFF' +
+        [
+          '$ErrorActionPreference = "Stop"',
+          'function Set-Clipboard {',
+          '  param([Parameter(ValueFromPipeline = $true)][string]$Value)',
+          '  process {',
+          '    [System.IO.File]::WriteAllText($env:TEST_CLIPBOARD_FILE, $Value, [System.Text.UTF8Encoding]::new($false))',
+          '  }',
+          '}',
+          'function Read-Host {',
+          '  param([string]$Prompt)',
+          '  return ""',
+          '}',
+          `. '${escapedCopyPs1}'`,
+        ].join('\r\n'),
+      'utf8',
+    );
+    const copyRun = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', copyWrapper],
+      {
+        cwd: otherCwd,
+        env: { ...cleanEnv(), TEST_CLIPBOARD_FILE: clipboardFile },
+        encoding: 'utf8',
+        timeout: 120_000,
+      },
+    );
+    assert.equal(
+      copyRun.status,
+      0,
+      `copy-local-token.ps1 failed from a special-character path:\n${copyRun.stdout}\n${copyRun.stderr}`,
+    );
+    assert.equal(await readFile(clipboardFile, 'utf8'), token);
+    assert.match(copyRun.stdout, /http:\/\/127\.0\.0\.1:8765\/v1/);
   },
 );
 

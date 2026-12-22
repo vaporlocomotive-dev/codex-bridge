@@ -1,5 +1,21 @@
-import { mkdir, readFile, appendFile, writeFile, rename, rm } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { appendFile, mkdir, open, rename, rm, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
+import readline from 'node:readline';
+
+const COMPACT_FLUSH_THRESHOLD_CHARS = 65_536;
+
+async function writeAll(handle: FileHandle, text: string): Promise<void> {
+  const buf = Buffer.from(text, 'utf8');
+  let offset = 0;
+  while (offset < buf.length) {
+    const { bytesWritten } = await handle.write(buf, offset, buf.length - offset);
+    if (bytesWritten <= 0) {
+      throw new Error('Short write while compacting cache');
+    }
+    offset += bytesWritten;
+  }
+}
 
 interface CacheRecord {
   key: string;
@@ -31,9 +47,9 @@ export class TranslationCache {
       return;
     }
     await mkdir(path.dirname(this.filePath), { recursive: true });
-    let contents = '';
+    let handle: FileHandle | undefined;
     try {
-      contents = await readFile(this.filePath, 'utf8');
+      handle = await open(this.filePath, 'r');
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         throw error;
@@ -41,21 +57,38 @@ export class TranslationCache {
       return;
     }
 
-    this.needsLeadingNewline = contents.length > 0 && !contents.endsWith('\n');
-    for (const line of contents.split(/\r?\n/)) {
-      if (!line.trim()) {
-        continue;
+    try {
+      const info = await handle.stat();
+      if (info.size > 0) {
+        const lastByte = Buffer.allocUnsafe(1);
+        const { bytesRead } = await handle.read(lastByte, 0, 1, info.size - 1);
+        this.needsLeadingNewline = bytesRead === 1 && lastByte[0] !== 0x0a;
       }
-      try {
-        const record = JSON.parse(line) as CacheRecord;
-        if (typeof record.key === 'string' && typeof record.value === 'string') {
-          this.values.delete(record.key);
-          this.values.set(record.key, record.value);
-          this.diskEntries += 1;
+    } finally {
+      await handle.close();
+    }
+
+    const stream = createReadStream(this.filePath, { encoding: 'utf8' });
+    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    try {
+      for await (const line of rl) {
+        if (!line.trim()) {
+          continue;
         }
-      } catch {
-        // Ignore a truncated final line after an interrupted append.
+        try {
+          const record = JSON.parse(line) as CacheRecord;
+          if (typeof record.key === 'string' && typeof record.value === 'string') {
+            this.values.delete(record.key);
+            this.values.set(record.key, record.value);
+            this.diskEntries += 1;
+          }
+        } catch {
+          // Ignore a truncated final line after an interrupted append.
+        }
       }
+    } finally {
+      rl.close();
+      stream.destroy();
     }
     this.trim();
   }
@@ -127,14 +160,29 @@ export class TranslationCache {
   private async compact(values: ReadonlyMap<string, string>): Promise<boolean> {
     const tempPath = this.filePath + '.tmp';
     const now = new Date().toISOString();
-    const contents = Array.from(values, ([key, value]) =>
-      JSON.stringify({ key, value, createdAt: now }),
-    ).join('\n') + '\n';
+    let handle: FileHandle | undefined;
     try {
-      await writeFile(tempPath, contents, { encoding: 'utf8', mode: 0o600 });
+      handle = await open(tempPath, 'w', 0o600);
+      const entries = Array.from(values.entries());
+      let chunk = '';
+      for (const [key, value] of entries) {
+        chunk += JSON.stringify({ key, value, createdAt: now }) + '\n';
+        if (chunk.length >= COMPACT_FLUSH_THRESHOLD_CHARS) {
+          await writeAll(handle, chunk);
+          chunk = '';
+        }
+      }
+      if (chunk.length > 0) {
+        await writeAll(handle, chunk);
+      }
+      await handle.close();
+      handle = undefined;
       await rename(tempPath, this.filePath);
       return true;
     } catch {
+      if (handle) {
+        await handle.close().catch(() => undefined);
+      }
       await rm(tempPath, { force: true }).catch(() => undefined);
       return false;
     }

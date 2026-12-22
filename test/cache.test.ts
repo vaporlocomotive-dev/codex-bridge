@@ -244,3 +244,122 @@ test('initialize is idempotent and resets in-memory and disk bookkeeping on relo
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('streams initialize and batched compact across >64 KiB, empty files, CRLF, and truncated tails', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-cache-stream-'));
+  try {
+    // 1) Empty file initializes cleanly with no leading newline on first append.
+    const emptyFile = path.join(directory, 'empty.jsonl');
+    await writeFile(emptyFile, '', 'utf8');
+    const emptyCache = new TranslationCache(emptyFile, 10, true);
+    await emptyCache.initialize();
+    assert.equal(emptyCache.size, 0);
+    await emptyCache.set('first', 'value-1');
+    const emptyContents = await readFile(emptyFile, 'utf8');
+    assert.equal(emptyContents.startsWith('\n'), false);
+    assert.equal(emptyContents.trim().split('\n').length, 1);
+
+    // 2) CRLF file initializes all records and appends without an extra blank line.
+    const crlfFile = path.join(directory, 'crlf.jsonl');
+    await writeFile(
+      crlfFile,
+      [
+        JSON.stringify({ key: 'c1', value: 'v1', createdAt: '2026-01-01T00:00:00Z' }),
+        JSON.stringify({ key: 'c2', value: 'v2', createdAt: '2026-01-01T00:00:00Z' }),
+      ].join('\r\n') + '\r\n',
+      'utf8',
+    );
+    const crlfCache = new TranslationCache(crlfFile, 10, true);
+    await crlfCache.initialize();
+    assert.equal(crlfCache.get('c1'), 'v1');
+    assert.equal(crlfCache.get('c2'), 'v2');
+    await crlfCache.set('c3', 'v3');
+    const crlfLines = (await readFile(crlfFile, 'utf8')).split(/\r?\n/).filter((line) => line.length > 0);
+    assert.equal(crlfLines.length, 3);
+    assert.equal((await readFile(crlfFile, 'utf8')).includes('\r\n\n'), false);
+
+    // 3) Multi-record >64 KiB round-trip triggers multi-chunk batched compaction.
+    const largeFile = path.join(directory, 'large.jsonl');
+    const maxEntries = 100;
+    const largeCache = new TranslationCache(largeFile, maxEntries, true);
+    await largeCache.initialize();
+    const payload = '가'.repeat(500);
+    for (let index = 0; index < maxEntries; index += 1) {
+      await largeCache.set(`k-${index}`, `${index}:${payload}`);
+    }
+    // Push diskEntries to maxEntries * 2 (200) to force compaction with >100 KiB of JSONL.
+    for (let index = 0; index < maxEntries; index += 1) {
+      await largeCache.set(`k-${index}`, `updated-${index}:${payload}`);
+    }
+    const compactedBytes = (await stat(largeFile)).size;
+    assert.ok(compactedBytes > 65_536, `expected >64 KiB compacted file, got ${compactedBytes}`);
+
+    const reloadedLarge = new TranslationCache(largeFile, maxEntries, true);
+    await reloadedLarge.initialize();
+    assert.equal(reloadedLarge.size, maxEntries);
+    assert.equal(reloadedLarge.get('k-0'), `updated-0:${payload}`);
+    assert.equal(reloadedLarge.get(`k-${maxEntries - 1}`), `updated-${maxEntries - 1}:${payload}`);
+
+    // 4) Truncated trailing line after compacted file sets needsLeadingNewline and recovers cleanly.
+    const truncFile = path.join(directory, 'trunc-stream.jsonl');
+    await writeFile(
+      truncFile,
+      JSON.stringify({ key: 'ok', value: 'good', createdAt: '2026-01-01T00:00:00Z' }) +
+        '\r\n{"key":"cut","val',
+      'utf8',
+    );
+    const truncCache = new TranslationCache(truncFile, 10, true);
+    await truncCache.initialize();
+    assert.equal(truncCache.size, 1);
+    assert.equal(truncCache.get('ok'), 'good');
+    await truncCache.set('after', 'recovered');
+    const rawTrunc = await readFile(truncFile, 'utf8');
+    assert.match(rawTrunc, /\{"key":"cut","val\n\{"key":"after"/);
+
+    const reloadedTrunc = new TranslationCache(truncFile, 10, true);
+    await reloadedTrunc.initialize();
+    assert.equal(reloadedTrunc.size, 2);
+    assert.equal(reloadedTrunc.get('ok'), 'good');
+    assert.equal(reloadedTrunc.get('after'), 'recovered');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('compacts a stable snapshot while concurrent cache hits reorder LRU entries', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-cache-snapshot-'));
+  try {
+    const cacheFile = path.join(directory, 'translations.jsonl');
+    const cache = new TranslationCache(cacheFile, 2, true);
+    await cache.initialize();
+    const payload = 'x'.repeat(40_000);
+
+    let running = true;
+    const hits = (async () => {
+      while (running) {
+        cache.get('k-2');
+        cache.get('k-3');
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    })();
+    try {
+      await Promise.all(
+        Array.from({ length: 4 }, (_, index) => cache.set(`k-${index}`, `${index}:${payload}`)),
+      );
+    } finally {
+      running = false;
+      await hits;
+    }
+
+    const records = (await readFile(cacheFile, 'utf8'))
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { key: string });
+    assert.equal(records.length, 2);
+    assert.equal(new Set(records.map((record) => record.key)).size, 2);
+    assert.deepEqual(records.map((record) => record.key).sort(), ['k-2', 'k-3']);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

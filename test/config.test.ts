@@ -80,6 +80,38 @@ test('prefers CODEX_BRIDGE settings and falls back to v0.1 names', () => {
   }
 });
 
+test('resolves relative data directories against CODEX_BRIDGE_HOME', () => {
+  const saved = new Map<string, string | undefined>(
+    MANAGED_ENV.map((name) => [name, process.env[name]]),
+  );
+  try {
+    for (const name of MANAGED_ENV) {
+      delete process.env[name];
+    }
+    const home = path.join(os.tmpdir(), 'codex-bridge-relative-data-home');
+    process.env.CODEX_BRIDGE_HOME = home;
+    process.env.CODEX_BRIDGE_DATA_DIR = 'custom-data';
+    const relativeData = loadConfig();
+    assert.equal(relativeData.dataDirectory, path.join(home, 'custom-data'));
+    assert.equal(relativeData.runtimeDirectory, path.join(home, 'custom-data', 'runtime'));
+
+    delete process.env.CODEX_BRIDGE_HOME;
+    process.env.CODEX_TRANSLATOR_HOME = home;
+    delete process.env.CODEX_BRIDGE_DATA_DIR;
+    process.env.CODEX_TRANSLATOR_DATA_DIR = 'legacy-data';
+    const legacyRelativeData = loadConfig();
+    assert.equal(legacyRelativeData.dataDirectory, path.join(home, 'legacy-data'));
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    }
+  }
+});
+
 test('enforces loopback-only binding even with no-auth and normalizes loopback host', () => {
   const saved = new Map<string, string | undefined>(
     MANAGED_ENV.map((name) => [name, process.env[name]]),
@@ -176,6 +208,55 @@ test('uses 12 MiB default body limit and enforces 1 KiB..16 MiB bounds', () => {
 
     process.env.CODEX_BRIDGE_BODY_LIMIT = '16777217';
     assert.throws(() => loadConfig(), /CODEX_BRIDGE_BODY_LIMIT must be an integer between 1024 and 16777216/);
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    }
+  }
+});
+
+test('parses valid boolean spellings and rejects invalid boolean env values', () => {
+  const saved = new Map<string, string | undefined>(
+    MANAGED_ENV.map((name) => [name, process.env[name]]),
+  );
+  try {
+    for (const name of MANAGED_ENV) {
+      delete process.env[name];
+    }
+
+    const targets: Array<{
+      envName: 'CODEX_BRIDGE_PERSIST_CACHE' | 'CODEX_BRIDGE_NO_AUTH';
+      read: (config: ReturnType<typeof loadConfig>) => boolean;
+    }> = [
+      { envName: 'CODEX_BRIDGE_PERSIST_CACHE', read: (config) => config.cachePersistent },
+      { envName: 'CODEX_BRIDGE_NO_AUTH', read: (config) => config.noAuth },
+    ];
+    const trueValues = ['1', 'true', 'TRUE', ' True ', 'yes', 'YES', ' Yes ', 'on', 'ON', ' On '];
+    const falseValues = ['0', 'false', 'FALSE', ' False ', 'no', 'NO', ' No ', 'off', 'OFF', ' Off '];
+    const invalidValues = ['treu', 'disabled', '2'];
+
+    for (const target of targets) {
+      for (const value of trueValues) {
+        process.env[target.envName] = value;
+        assert.equal(target.read(loadConfig()), true, `${target.envName}=${value}`);
+      }
+      for (const value of falseValues) {
+        process.env[target.envName] = value;
+        assert.equal(target.read(loadConfig()), false, `${target.envName}=${value}`);
+      }
+      for (const value of invalidValues) {
+        process.env[target.envName] = value;
+        assert.throws(
+          () => loadConfig(),
+          new RegExp(`^Error: ${target.envName} must be a boolean$`),
+        );
+      }
+      delete process.env[target.envName];
+    }
   } finally {
     for (const [name, value] of saved) {
       if (value === undefined) {

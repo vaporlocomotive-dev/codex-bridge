@@ -55,7 +55,14 @@ function booleanEnv(name: string, legacyName: string, fallback = false): boolean
   if (raw === undefined || raw.trim() === '') {
     return fallback;
   }
-  return ['1', 'true', 'yes', 'on'].includes(raw.trim().toLowerCase());
+  const normalized = raw.trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(normalized)) {
+    return true;
+  }
+  if (['0', 'false', 'no', 'off'].includes(normalized)) {
+    return false;
+  }
+  throw new Error(name + ' must be a boolean');
 }
 
 function effortEnv(): AppConfig['reasoningEffort'] {
@@ -83,6 +90,7 @@ export function loadConfig(): AppConfig {
     stringEnv('CODEX_BRIDGE_HOME', 'CODEX_TRANSLATOR_HOME', process.cwd()),
   );
   const dataDirectory = path.resolve(
+    root,
     stringEnv('CODEX_BRIDGE_DATA_DIR', 'CODEX_TRANSLATOR_DATA_DIR', path.join(root, 'data')),
   );
   const host = assertLoopback(

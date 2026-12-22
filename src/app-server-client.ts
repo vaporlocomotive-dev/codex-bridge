@@ -181,6 +181,7 @@ export class CodexUpstreamError extends Error {
 }
 
 const MODEL_CACHE_TTL_MS = 60_000;
+const LATE_RESULT_HANDLER_TTL_MS = 60_000;
 const MAX_STDERR_LINE_CHARS = 8_192;
 const GRACEFUL_EXIT_WAIT_MS = 300;
 const WINDOWS_TASKKILL_TIMEOUT_MS = 2_000;
@@ -490,6 +491,10 @@ export class CodexAppServerClient implements StructuredRunner {
   private startupEpoch = 0;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
+  private readonly lateResultHandlers = new Map<
+    number,
+    { handler: (result: unknown) => void; timer: NodeJS.Timeout }
+  >();
   private readonly turns = new Map<string, TurnWaiter>();
   private stopping = false;
   private status: AppStatus = { ready: false, authMode: null, planType: null };
@@ -680,6 +685,14 @@ export class CodexAppServerClient implements StructuredRunner {
         },
       },
       20_000,
+      (lateResult) => {
+        const lateThreadId = nonEmptyString(
+          (lateResult as { thread?: { id?: unknown } } | undefined)?.thread?.id,
+        );
+        if (lateThreadId && this.child && !this.stopping) {
+          void unsubscribeThread(lateThreadId);
+        }
+      },
     );
     void threadStartRequest.then(
       (lateStarted) => {
@@ -823,6 +836,7 @@ export class CodexAppServerClient implements StructuredRunner {
     this.lineReader?.close();
     this.lineReader = null;
     this.failAll(new Error('Codex app-server stopped'));
+    this.clearLateResultHandlers();
     this.startPromise = null;
     this.status = { ready: false, authMode: null, planType: null };
     this.clearModelCatalog();
@@ -986,22 +1000,31 @@ export class CodexAppServerClient implements StructuredRunner {
     method: string,
     params: Record<string, unknown>,
     timeoutMs: number,
+    onLateResult?: (result: unknown) => void,
   ): Promise<T> {
     if (!this.child) {
       return Promise.reject(new Error('Codex app-server is not running'));
     }
-    return this.requestRaw<T>(method, params, timeoutMs);
+    return this.requestRaw<T>(method, params, timeoutMs, onLateResult);
   }
 
   private requestRaw<T = unknown>(
     method: string,
     params: Record<string, unknown>,
     timeoutMs: number,
+    onLateResult?: (result: unknown) => void,
   ): Promise<T> {
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        if (onLateResult) {
+          const cleanupTimer = setTimeout(() => {
+            this.lateResultHandlers.delete(id);
+          }, LATE_RESULT_HANDLER_TTL_MS);
+          cleanupTimer.unref?.();
+          this.lateResultHandlers.set(id, { handler: onLateResult, timer: cleanupTimer });
+        }
         reject(new CodexRequestTimeoutError(method));
       }, timeoutMs);
       this.pending.set(id, {
@@ -1050,6 +1073,18 @@ export class CodexAppServerClient implements StructuredRunner {
     ) {
       const pending = this.pending.get(message.id);
       if (!pending) {
+        const late = this.lateResultHandlers.get(message.id);
+        if (late) {
+          this.lateResultHandlers.delete(message.id);
+          clearTimeout(late.timer);
+          if (message.result !== undefined) {
+            try {
+              late.handler(message.result);
+            } catch {
+              // Ignore errors from late-result cleanup handlers.
+            }
+          }
+        }
         return;
       }
       clearTimeout(pending.timer);
@@ -1398,7 +1433,15 @@ export class CodexAppServerClient implements StructuredRunner {
       error: sanitizePublicErrorMessage(error),
     };
     this.failAll(error);
+    this.clearLateResultHandlers();
     this.clearModelCatalog();
+  }
+
+  private clearLateResultHandlers(): void {
+    for (const entry of this.lateResultHandlers.values()) {
+      clearTimeout(entry.timer);
+    }
+    this.lateResultHandlers.clear();
   }
 
   private failAll(error: Error): void {

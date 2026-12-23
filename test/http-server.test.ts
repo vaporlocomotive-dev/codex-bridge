@@ -2807,6 +2807,69 @@ test('validates Responses include and stream_options compatibility rules', async
   );
 });
 
+test('destroys backpressured SSE sockets directly without buffering an extra error frame', async (context) => {
+  for (const endpoint of [
+    { path: '/v1/chat/completions', body: { stream: true, messages: [{ role: 'user', content: 'Hello' }] } },
+    { path: '/v1/responses', body: { stream: true, input: 'Hello' } },
+  ]) {
+    const { base, server } = await startFixture(context);
+    const writtenFrames: string[] = [];
+    let destroyed = false;
+
+    // Intercept the response object before route() runs so we can simulate
+    // a stalled SSE socket buffer overflowing maxBufferedBytes on the first delta frame.
+    const listeners = server.listeners('request') as Array<
+      (req: http.IncomingMessage, res: http.ServerResponse) => void
+    >;
+    server.removeAllListeners('request');
+    server.on('request', (req, res) => {
+      const origWrite = res.write.bind(res);
+      const origDestroy = res.destroy.bind(res);
+      let sawDelta = false;
+      res.write = ((chunk: unknown, ...rest: unknown[]) => {
+        const text = typeof chunk === 'string' ? chunk : Buffer.isBuffer(chunk) ? chunk.toString('utf8') : '';
+        writtenFrames.push(text);
+        if (
+          !sawDelta &&
+          (/"content":"[^"]/.test(text) || text.includes('response.output_text.delta'))
+        ) {
+          sawDelta = true;
+          Object.defineProperty(res, 'writableLength', {
+            configurable: true,
+            get: () => 2 * 1024 * 1024,
+          });
+          return false;
+        }
+        return (origWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
+      }) as typeof res.write;
+      res.destroy = ((error?: Error) => {
+        destroyed = true;
+        return origDestroy(error);
+      }) as typeof res.destroy;
+      for (const listener of listeners) {
+        listener(req, res);
+      }
+    });
+
+    try {
+      const response = await authorizedFetch(base + endpoint.path, {
+        method: 'POST',
+        body: JSON.stringify(endpoint.body),
+      });
+      await response.text();
+    } catch {
+      // Expected: server destroys the stalled socket mid-stream.
+    }
+
+    assert.equal(destroyed, true, endpoint.path + ' should destroy backpressured socket');
+    assert.equal(
+      writtenFrames.some((frame) => frame.includes('SSE client is too slow') || frame.includes('response.failed')),
+      false,
+      endpoint.path + ' must not buffer an extra error frame after backpressure',
+    );
+  }
+});
+
 async function startFixture(
   context: TestContext,
   options: {

@@ -33,7 +33,8 @@ class MicroBatcher<T> {
   private pending: Array<QueueEntry<T>> = [];
   private timer: NodeJS.Timeout | null = null;
   private readonly activeKeys = new Set<string>();
-  private lastFlushedKey: string | undefined;
+  private flushSequence = 0;
+  private readonly lastFlushedOrder = new Map<string, number>();
 
   constructor(
     private readonly maxItems: number,
@@ -167,13 +168,17 @@ class MicroBatcher<T> {
     if (keys.length === 0) {
       return undefined;
     }
-    if (this.lastFlushedKey !== undefined) {
-      const index = keys.indexOf(this.lastFlushedKey);
-      if (index >= 0) {
-        return keys[(index + 1) % keys.length];
+    let chosen = keys[0];
+    let chosenOrder = this.lastFlushedOrder.get(chosen!) ?? -1;
+    for (let index = 1; index < keys.length; index += 1) {
+      const candidate = keys[index]!;
+      const order = this.lastFlushedOrder.get(candidate) ?? -1;
+      if (order < chosenOrder) {
+        chosen = candidate;
+        chosenOrder = order;
       }
     }
-    return keys[0];
+    return chosen;
   }
 
   private flush(): void {
@@ -186,7 +191,7 @@ class MicroBatcher<T> {
       if (entries.length === 0) {
         return;
       }
-      this.lastFlushedKey = key;
+      this.lastFlushedOrder.set(key, ++this.flushSequence);
       this.activeKeys.add(key);
       void this.processEntries(key, entries);
     }
@@ -209,6 +214,8 @@ class MicroBatcher<T> {
       this.activeKeys.delete(key);
       if (this.pending.length > 0) {
         this.schedule(true);
+      } else if (this.activeKeys.size === 0) {
+        this.lastFlushedOrder.clear();
       }
     }
   }

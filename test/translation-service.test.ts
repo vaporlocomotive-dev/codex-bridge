@@ -768,9 +768,16 @@ test('rotates eligible model keys round-robin so sustained bursts do not starve 
       isDefault: false,
       supportedReasoningEfforts: [{ reasoningEffort: 'low' }],
     },
+    {
+      id: 'gpt-5.6-c',
+      model: 'gpt-5.6-c',
+      displayName: 'GPT-5.6 C',
+      isDefault: false,
+      supportedReasoningEfforts: [{ reasoningEffort: 'low' }],
+    },
   ];
   const order: string[] = [];
-  const gates = [deferred<void>(), deferred<void>(), deferred<void>()];
+  const gates = [deferred<void>(), deferred<void>(), deferred<void>(), deferred<void>()];
   let callIndex = 0;
 
   const runner: StructuredRunner = {
@@ -805,10 +812,11 @@ test('rotates eligible model keys round-robin so sustained bursts do not starve 
   await cache.initialize();
   const service = new TranslationService(config, runner, cache);
 
-  // Queue two items for Model A (overflowing maxBatchItems=1) and one item for Model B.
+  // Queue two items for Model A (overflowing maxBatchItems=1) and one each for Model B and C.
   const a1 = service.translate({ text: 'a1', model: 'gpt-5.6-a' });
   const a2 = service.translate({ text: 'a2', model: 'gpt-5.6-a' });
   const b1 = service.translate({ text: 'b1', model: 'gpt-5.6-b' });
+  const c1 = service.translate({ text: 'c1', model: 'gpt-5.6-c' });
 
   for (let i = 0; i < 50 && order.length < 1; i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 5));
@@ -816,7 +824,7 @@ test('rotates eligible model keys round-robin so sustained bursts do not starve 
   assert.equal(order[0], 'gpt-5.6-a');
   gates[0]!.resolve();
 
-  // Next flush must pick Model B instead of starving it behind Model A's overflow.
+  // Next flush must pick Model B, then Model C (even after B drains), before returning to A.
   for (let i = 0; i < 50 && order.length < 2; i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
@@ -826,10 +834,16 @@ test('rotates eligible model keys round-robin so sustained bursts do not starve 
   for (let i = 0; i < 50 && order.length < 3; i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
-  assert.equal(order[2], 'gpt-5.6-a');
+  assert.equal(order[2], 'gpt-5.6-c');
   gates[2]!.resolve();
 
-  await Promise.all([a1, a2, b1]);
+  for (let i = 0; i < 50 && order.length < 4; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(order[3], 'gpt-5.6-a');
+  gates[3]!.resolve();
+
+  await Promise.all([a1, a2, b1, c1]);
 });
 
 function deferred<T>(): {

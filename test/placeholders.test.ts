@@ -47,3 +47,17 @@ test('still rejects duplicated, missing, and unknown protected placeholders', ()
     /unknown protected placeholder/i,
   );
 });
+
+test('protects C printf length modifiers as atomic placeholders without touching percentages', () => {
+  const source = 'Score: %lld pts, size=%zu, hex=%1$08lx, ratio=%.2lf, byte=%hhu (50% off)';
+  const protectedText = protectPlaceholders(source);
+  assert.deepEqual(
+    protectedText.placeholders.map((p) => p.value),
+    ['%lld', '%zu', '%1$08lx', '%.2lf', '%hhu'],
+  );
+  assert.equal(protectedText.text.includes('50% off'), true);
+  assert.equal(
+    restorePlaceholders(protectedText.text, protectedText.placeholders),
+    source,
+  );
+});

@@ -1272,13 +1272,14 @@ test('distinguishes cancellation, timeout, and upstream failures without unhandl
     );
 
     // Slow DNS that rejects AFTER timeout must not trigger unhandledRejection.
+    let rejectLateDns: ((error: Error) => void) | undefined;
     const slowDnsTimeout = injectedResolver(
       {
         lookup: async () => new Promise<readonly ResolvedImageAddress[]>((_resolve, reject) => {
-          setTimeout(() => reject(new Error('late dns error')), 25);
+          rejectLateDns = reject;
         }),
       },
-      5,
+      15,
     );
     await assert.rejects(
       slowDnsTimeout.resolve('https://images.example.test/secret.png', {
@@ -1291,15 +1292,17 @@ test('distinguishes cancellation, timeout, and upstream failures without unhandl
         error.statusCode === 504 &&
         !error.message.includes('secret.png'),
     );
+    rejectLateDns?.(new Error('late dns error'));
 
     // Slow HTTP that rejects AFTER timeout must not trigger unhandledRejection.
+    let rejectLateHttp: ((error: Error) => void) | undefined;
     const slowHttpTimeout = injectedResolver(
       {
         request: async () => new Promise<ImageTransportResponse>((_resolve, reject) => {
-          setTimeout(() => reject(new Error('late socket error')), 25);
+          rejectLateHttp = reject;
         }),
       },
-      5,
+      15,
     );
     await assert.rejects(
       slowHttpTimeout.resolve('https://images.example.test/secret.png', {
@@ -1312,9 +1315,10 @@ test('distinguishes cancellation, timeout, and upstream failures without unhandl
         error.statusCode === 504 &&
         !error.message.includes('secret.png'),
     );
+    rejectLateHttp?.(new Error('late socket error'));
 
     // Wait for late rejections to settle and verify zero unhandledRejections.
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await new Promise((resolve) => setTimeout(resolve, 25));
     assert.deepEqual(unhandled, []);
 
     const failing = injectedResolver({ request: async () => { throw new Error('socket secret'); } });

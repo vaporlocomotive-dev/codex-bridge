@@ -499,3 +499,19 @@ test('initialize skips overlong corrupt lines without failing and keeps trailing
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('serializes concurrent initialize() and set() without ENOENT or lost writes', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-cache-init-race-'));
+  try {
+    const cacheFile = path.join(directory, 'nested', 'translations.jsonl');
+    const cache = new TranslationCache(cacheFile, 10, true);
+    await Promise.all([cache.initialize(), cache.set('k1', 'v1')]);
+    assert.equal(cache.get('k1'), 'v1');
+
+    const reloaded = new TranslationCache(cacheFile, 10, true);
+    await reloaded.initialize();
+    assert.equal(reloaded.get('k1'), 'v1');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

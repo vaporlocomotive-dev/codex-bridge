@@ -3164,6 +3164,17 @@ test('rejects invalid UTF-8 JSON bodies, non-UTF-8 charsets, and duplicate singl
   );
   assert.match(dupContentType, /^HTTP\/1\.1 415 /);
   assert.match(dupContentType, /"code":"unsupported_media_type"/);
+
+  const dupOrigin = await sendRaw(
+    `GET /health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: http://127.0.0.1:${port}\r\nOrigin: http://localhost:${port}\r\nConnection: close\r\n\r\n`,
+  );
+  assert.match(dupOrigin, /^HTTP\/1\.1 403 /);
+  assert.match(dupOrigin, /"code":"forbidden_origin"/);
+
+  const dupContentLength = await sendRaw(
+    `POST /translate HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer local-secret\r\nContent-Type: application/json\r\nContent-Length: 13\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{"text":"hi"}`,
+  );
+  assert.match(dupContentLength, /^HTTP\/1\.1 400 /);
 });
 
 function authorizedFetch(url: string, init: RequestInit = {}): Promise<Response> {

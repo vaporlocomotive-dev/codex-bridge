@@ -169,7 +169,11 @@ export function createHttpServer(
       );
       return;
     }
-    if (request.headers.origin !== undefined && !isAllowedLoopbackOrigin(request.headers.origin)) {
+    const originHeaders = getHeaderValues(request, 'origin');
+    if (
+      originHeaders.length > 1 ||
+      (originHeaders.length === 1 && !isAllowedLoopbackOrigin(originHeaders[0]))
+    ) {
       const extraHeaders: Record<string, string> = {};
       if (!request.complete) {
         scheduleConnectionTeardown(request, response, extraHeaders, false);
@@ -191,7 +195,7 @@ export function createHttpServer(
     }
     const secFetchSite = request.headers['sec-fetch-site'];
     if (
-      request.headers.origin === undefined &&
+      originHeaders.length === 0 &&
       typeof secFetchSite === 'string' &&
       secFetchSite.split(',').some((value) => value.trim().toLowerCase() === 'cross-site')
     ) {

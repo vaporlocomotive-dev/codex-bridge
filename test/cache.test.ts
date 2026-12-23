@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, rmSync } from 'node:fs';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -79,8 +79,11 @@ test('publishes a durable append and preserves original file when compaction fai
     await cache.initialize();
     await cache.set('shared', 'first');
 
-    mkdirSync(cacheFile + '.tmp');
+    const internal = cache as unknown as { compact: () => Promise<boolean> };
+    const originalCompact = internal.compact.bind(cache);
+    internal.compact = async () => false;
     await cache.set('shared', 'durable');
+    internal.compact = originalCompact;
     assert.equal(cache.get('shared'), 'durable');
 
     const contents = await readFile(cacheFile, 'utf8');
@@ -146,10 +149,12 @@ test('backs off compaction after failure and recovers with a leading newline aft
     await cache.set('k', 'v1');
 
     // Block compaction on diskEntries === 2 (maxEntries * 2).
-    mkdirSync(cacheFile + '.tmp');
+    const internal = cache as unknown as { compact: () => Promise<boolean> };
+    const originalCompact = internal.compact.bind(cache);
+    internal.compact = async () => false;
     await cache.set('k', 'v2');
     // Unblock compaction immediately; backoff should defer retry by max(100, floor(1/4)) = 100 writes.
-    rmSync(cacheFile + '.tmp', { recursive: true, force: true });
+    internal.compact = originalCompact;
 
     for (let index = 3; index <= 6; index += 1) {
       await cache.set('k', 'v' + index);
@@ -389,6 +394,107 @@ test('compacts a stable snapshot while concurrent cache hits reorder LRU entries
     assert.equal(records.length, 2);
     assert.equal(new Set(records.map((record) => record.key)).size, 2);
     assert.deepEqual(records.map((record) => record.key).sort(), ['k-2', 'k-3']);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('compact uses exclusive temp files, ignores pre-existing .tmp artifacts, and preserves 0o600 on POSIX', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-cache-safe-tmp-'));
+  try {
+    const cacheFile = path.join(directory, 'translations.jsonl');
+    const decoyTmp = cacheFile + '.tmp';
+    const targetFile = path.join(directory, 'target.txt');
+    await writeFile(targetFile, 'sensitive-target', 'utf8');
+
+    if (process.platform !== 'win32') {
+      await symlink(targetFile, decoyTmp);
+    } else {
+      await writeFile(decoyTmp, 'decoy-contents', { encoding: 'utf8', mode: 0o644 });
+    }
+
+    const cache = new TranslationCache(cacheFile, 1, true);
+    await cache.initialize();
+    await cache.set('k', 'v1');
+    await cache.set('k', 'v2');
+
+    assert.equal(cache.get('k'), 'v2');
+    assert.equal(await readFile(targetFile, 'utf8'), 'sensitive-target');
+    if (process.platform !== 'win32') {
+      const info = await stat(cacheFile);
+      assert.equal(info.mode & 0o777, 0o600);
+      const decoyInfo = await lstat(decoyTmp);
+      assert.equal(decoyInfo.isSymbolicLink(), true);
+    } else {
+      assert.equal(await readFile(decoyTmp, 'utf8'), 'decoy-contents');
+    }
+
+    const compactedLines = (await readFile(cacheFile, 'utf8')).trim().split(/\r?\n/);
+    assert.equal(compactedLines.length, 1);
+    const leftover = (await readdir(directory)).filter(
+      (name) =>
+        name !== 'translations.jsonl.tmp' &&
+        name.startsWith('translations.jsonl.') &&
+        name.endsWith('.tmp'),
+    );
+    assert.deepEqual(leftover, []);
+
+    if (process.platform !== 'win32') {
+      const symlinkCache = path.join(directory, 'linked.jsonl');
+      await symlink(targetFile, symlinkCache);
+      const linked = new TranslationCache(symlinkCache, 2, true);
+      await assert.rejects(
+        () => linked.initialize(),
+        (error: unknown) => (error as NodeJS.ErrnoException).code === 'ELOOP',
+      );
+      await assert.rejects(
+        () => linked.set('k', 'v'),
+        (error: unknown) => (error as NodeJS.ErrnoException).code === 'ELOOP',
+      );
+      assert.equal(await readFile(targetFile, 'utf8'), 'sensitive-target');
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('initialize skips overlong corrupt lines without failing and keeps trailing newline recovery', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-cache-overlong-'));
+  try {
+    const cacheFile = path.join(directory, 'translations.jsonl');
+    const oversizedLine = JSON.stringify({
+      key: 'huge',
+      value: 'a'.repeat(8 * 1024 * 1024 + 1024),
+      createdAt: '2026-01-01T00:00:00Z',
+    });
+    const validBefore = JSON.stringify({
+      key: 'before',
+      value: 'ok-before',
+      createdAt: '2026-01-01T00:00:00Z',
+    });
+    const validAfter = JSON.stringify({
+      key: 'after',
+      value: 'ok-after',
+      createdAt: '2026-01-01T00:00:00Z',
+    });
+    await writeFile(
+      cacheFile,
+      validBefore + '\n' + oversizedLine + '\n' + validAfter + '\n' + oversizedLine,
+      'utf8',
+    );
+
+    const cache = new TranslationCache(cacheFile, 10, true);
+    await cache.initialize();
+    assert.equal(cache.size, 2);
+    assert.equal(cache.get('before'), 'ok-before');
+    assert.equal(cache.get('after'), 'ok-after');
+    assert.equal(cache.get('huge'), undefined);
+
+    await cache.set('recovered', 'yes');
+    const reloaded = new TranslationCache(cacheFile, 10, true);
+    await reloaded.initialize();
+    assert.equal(reloaded.size, 3);
+    assert.equal(reloaded.get('recovered'), 'yes');
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

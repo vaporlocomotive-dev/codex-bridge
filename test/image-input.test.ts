@@ -1592,6 +1592,78 @@ test('enforces remote fetch concurrency cap and aborts queued callers immediatel
   assert.equal(active, 0);
 });
 
+test('fails fast on unsupported Content-Type or Content-Encoding before buffering response body', async () => {
+  const cases = [
+    {
+      rawHeaders: ['Content-Type', 'text/html; charset=utf-8'],
+      expectedCode: 'unsupported_media_type' as const,
+    },
+    {
+      rawHeaders: ['Content-Type', 'image/png', 'Content-Encoding', 'gzip'],
+      expectedCode: 'download_failed' as const,
+    },
+    {
+      rawHeaders: ['Content-Type', 'image/png', 'Content-Type', 'text/html'],
+      expectedCode: 'download_failed' as const,
+    },
+  ];
+
+  for (const testCase of cases) {
+    let responseDestroyed = false;
+    let requestDestroyed = false;
+    const origHttpsRequest = https.request;
+    (https as unknown as { request: typeof https.request }).request = ((
+      _url: URL | string,
+      _opts: https.RequestOptions,
+      callback: (res: http.IncomingMessage) => void,
+    ) => {
+      const fakeReq = new EventEmitter() as http.ClientRequest;
+      fakeReq.setTimeout = (() => fakeReq) as unknown as http.ClientRequest['setTimeout'];
+      fakeReq.destroy = (() => {
+        requestDestroyed = true;
+        return fakeReq;
+      }) as unknown as http.ClientRequest['destroy'];
+      fakeReq.end = (() => {
+        queueMicrotask(() => {
+          const fakeRes = new EventEmitter() as http.IncomingMessage;
+          fakeRes.statusCode = 200;
+          fakeRes.complete = false;
+          fakeRes.rawHeaders = testCase.rawHeaders;
+          fakeRes.destroy = (() => {
+            responseDestroyed = true;
+            return fakeRes;
+          }) as unknown as http.IncomingMessage['destroy'];
+          // Intentionally never emit 'data' or 'end': resolver must reject immediately on headers.
+          callback(fakeRes);
+        });
+        return fakeReq;
+      }) as unknown as http.ClientRequest['end'];
+      return fakeReq;
+    }) as unknown as typeof https.request;
+
+    try {
+      const resolver = new SafeImageInputResolver(
+        { timeoutMs: 2_000 },
+        { lookup: async () => [PUBLIC_ADDRESS] },
+      );
+      await assert.rejects(
+        resolver.resolve('https://images.example.test/fail-fast.png', {
+          field: FIELD,
+          maxBytes: 100_000,
+        }),
+        (error: unknown) =>
+          error instanceof ImageInputError &&
+          error.code === testCase.expectedCode &&
+          error.statusCode === 502,
+      );
+      assert.equal(responseDestroyed, true);
+      assert.equal(requestDestroyed, true);
+    } finally {
+      (https as unknown as { request: typeof https.request }).request = origHttpsRequest;
+    }
+  }
+});
+
 function injectedResolver(
   overrides: Partial<ImageInputResolverDependencies>,
   timeoutMs = 1_000,

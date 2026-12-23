@@ -1452,3 +1452,120 @@ test(
     assert.ok(typeof parsed.builtAtUtc === 'string' && parsed.builtAtUtc.length > 0);
   },
 );
+
+test(
+  'copy-local-token.ps1 and test-request.ps1 resolve relative CODEX_BRIDGE_DATA_DIR against CODEX_BRIDGE_HOME',
+  { skip: process.platform !== 'win32' },
+  async (context) => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-home-data-'));
+    context.after(() => rm(tempDir, { recursive: true, force: true }));
+
+    const stage = path.join(tempDir, 'stage');
+    const toolsDir = path.join(stage, 'tools');
+    const customHome = path.join(tempDir, 'custom-home');
+    const relativeDataDir = path.join(customHome, 'rel-data');
+    await mkdir(toolsDir, { recursive: true });
+    await mkdir(relativeDataDir, { recursive: true });
+
+    const expectedToken = 'home-relative-data-token-0123456789abcdef';
+    await writeFile(path.join(relativeDataDir, 'token.txt'), `${expectedToken}\n`, 'utf8');
+
+    const stagedCopyPs1 = path.join(toolsDir, 'copy-local-token.ps1');
+    await copyFile(
+      path.join(REPO_ROOT, 'packaging', 'windows', 'tools', 'copy-local-token.ps1'),
+      stagedCopyPs1,
+    );
+
+    const clipboardFile = path.join(tempDir, 'clipboard.txt');
+    const copyWrapper = path.join(tempDir, 'run-copy.ps1');
+    await writeFile(
+      copyWrapper,
+      '\uFEFF' +
+        [
+          '$ErrorActionPreference = "Stop"',
+          'function Set-Clipboard {',
+          '  param([Parameter(ValueFromPipeline = $true)][string]$Value)',
+          '  process {',
+          '    [System.IO.File]::WriteAllText($env:TEST_CLIPBOARD_FILE, $Value, [System.Text.UTF8Encoding]::new($false))',
+          '  }',
+          '}',
+          'function Read-Host { param([string]$Prompt) return "" }',
+          `. '${stagedCopyPs1.replace(/'/g, "''")}'`,
+        ].join('\r\n'),
+      'utf8',
+    );
+
+    const baseEnv: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of [
+      'CODEX_BRIDGE_HOME',
+      'CODEX_TRANSLATOR_HOME',
+      'CODEX_BRIDGE_DATA_DIR',
+      'CODEX_TRANSLATOR_DATA_DIR',
+      'CODEX_BRIDGE_TOKEN',
+      'CODEX_TRANSLATOR_TOKEN',
+      'CODEX_BRIDGE_NO_AUTH',
+      'CODEX_TRANSLATOR_NO_AUTH',
+    ]) {
+      delete baseEnv[key];
+    }
+
+    const copyRun = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', copyWrapper],
+      {
+        cwd: tempDir,
+        env: {
+          ...baseEnv,
+          CODEX_BRIDGE_HOME: customHome,
+          CODEX_BRIDGE_DATA_DIR: 'rel-data',
+          TEST_CLIPBOARD_FILE: clipboardFile,
+        },
+        encoding: 'utf8',
+        timeout: 60_000,
+      },
+    );
+    assert.equal(copyRun.status, 0, `copy-local-token.ps1 failed:\n${copyRun.stdout}\n${copyRun.stderr}`);
+    assert.equal(await readFile(clipboardFile, 'utf8'), expectedToken);
+
+    let capturedAuth = '';
+    const mockServer = http.createServer((req, res) => {
+      capturedAuth = req.headers.authorization ?? '';
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/v1/models') {
+        res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-codex', is_default: true }] }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    context.after(() => new Promise<void>((resolve) => mockServer.close(() => resolve())));
+    const addr = mockServer.address();
+    assert.ok(addr && typeof addr !== 'string');
+
+    const stagedScriptsDir = path.join(stage, 'scripts');
+    await mkdir(stagedScriptsDir, { recursive: true });
+    const stagedTestReqPs1 = path.join(stagedScriptsDir, 'test-request.ps1');
+    await copyFile(path.join(REPO_ROOT, 'scripts', 'test-request.ps1'), stagedTestReqPs1);
+
+    const testReqRun = await runPowerShellProcess(
+      stagedTestReqPs1,
+      [],
+      {
+        cwd: stage,
+        env: {
+          ...baseEnv,
+          CODEX_BRIDGE_HOST: '127.0.0.1',
+          CODEX_BRIDGE_PORT: String(addr.port),
+          CODEX_BRIDGE_HOME: customHome,
+          CODEX_BRIDGE_DATA_DIR: 'rel-data',
+        },
+      },
+    );
+    assert.equal(
+      testReqRun.status,
+      0,
+      `test-request.ps1 failed:\n${testReqRun.stdout}\n${testReqRun.stderr}`,
+    );
+    assert.equal(capturedAuth, `Bearer ${expectedToken}`);
+  },
+);

@@ -496,6 +496,7 @@ export class CodexAppServerClient implements StructuredRunner {
     { handler: (result: unknown) => void; timer: NodeJS.Timeout }
   >();
   private readonly turns = new Map<string, TurnWaiter>();
+  private readonly pendingTerminations = new Set<Promise<void>>();
   private stopping = false;
   private status: AppStatus = { ready: false, authMode: null, planType: null };
   private modelCatalog: { models: CodexModel[]; expiresAt: number } | null = null;
@@ -841,7 +842,10 @@ export class CodexAppServerClient implements StructuredRunner {
     this.status = { ready: false, authMode: null, planType: null };
     this.clearModelCatalog();
     if (child) {
-      await terminateChildProcess(child);
+      await this.terminateChildTracked(child);
+    }
+    if (this.pendingTerminations.size > 0) {
+      await Promise.allSettled([...this.pendingTerminations]);
     }
   }
 
@@ -1424,7 +1428,7 @@ export class CodexAppServerClient implements StructuredRunner {
     this.lineReader?.close();
     this.lineReader = null;
     if (!child.killed) {
-      child.kill();
+      void this.terminateChildTracked(child);
     }
     this.status = {
       ready: false,
@@ -1435,6 +1439,14 @@ export class CodexAppServerClient implements StructuredRunner {
     this.failAll(error);
     this.clearLateResultHandlers();
     this.clearModelCatalog();
+  }
+
+  private terminateChildTracked(child: ChildProcessWithoutNullStreams): Promise<void> {
+    const task = terminateChildProcess(child).finally(() => {
+      this.pendingTerminations.delete(task);
+    });
+    this.pendingTerminations.add(task);
+    return task;
   }
 
   private clearLateResultHandlers(): void {

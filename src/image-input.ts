@@ -826,6 +826,7 @@ async function defaultRequest(options: ImageTransportRequest): Promise<ImageTran
     const onResponse = (response: http.IncomingMessage): void => {
       receivedResponse = true;
       options.onResponseStart?.();
+      response.once('error', () => finish(new TransportFailure('network')));
       const statusCode = response.statusCode ?? 0;
       const headers = copyHeaders(response.rawHeaders);
       if (statusCode !== 200) {
@@ -857,6 +858,12 @@ async function defaultRequest(options: ImageTransportRequest): Promise<ImageTran
           return;
         }
       }
+      if (hasInvalidResponseHeadersForImage(headers)) {
+        response.destroy();
+        request.destroy();
+        finish(undefined, { body: Buffer.alloc(0), headers, statusCode });
+        return;
+      }
       const chunks: Buffer[] = [];
       let size = 0;
       response.on('data', (chunk: Buffer | string) => {
@@ -882,7 +889,6 @@ async function defaultRequest(options: ImageTransportRequest): Promise<ImageTran
         }
       });
       response.once('aborted', () => finish(new TransportFailure('network')));
-      response.once('error', () => finish(new TransportFailure('network')));
     };
 
     const baseRequestOptions: http.RequestOptions = {
@@ -922,6 +928,36 @@ async function defaultRequest(options: ImageTransportRequest): Promise<ImageTran
     }
     request.end();
   });
+}
+
+function hasInvalidResponseHeadersForImage(
+  headers: Readonly<Record<string, string | string[] | undefined>>,
+): boolean {
+  const rawContentType = headers['content-type'];
+  if (Array.isArray(rawContentType) && rawContentType.length > 1) {
+    return true;
+  }
+  const singleType = Array.isArray(rawContentType) ? rawContentType[0] : rawContentType;
+  const normalizedType = singleType?.split(';', 1)[0]?.trim().toLowerCase();
+  const declaredMime = normalizedType === 'image/jpg' ? 'image/jpeg' : normalizedType;
+  if (
+    declaredMime &&
+    declaredMime !== 'application/octet-stream' &&
+    declaredMime !== 'binary/octet-stream' &&
+    !ALLOWED_MIME_TYPES.has(declaredMime)
+  ) {
+    return true;
+  }
+  const rawEncoding = headers['content-encoding'];
+  if (Array.isArray(rawEncoding) && rawEncoding.length > 1) {
+    return true;
+  }
+  const singleEncoding = Array.isArray(rawEncoding) ? rawEncoding[0] : rawEncoding;
+  const normalizedEncoding = singleEncoding?.trim().toLowerCase();
+  if (normalizedEncoding && normalizedEncoding !== 'identity') {
+    return true;
+  }
+  return false;
 }
 
 function copyHeaders(

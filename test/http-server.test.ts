@@ -1985,6 +1985,54 @@ test('enforces route-scoped body limits, concurrent body-read cap, and JSON Cont
       req.destroy();
     }
   }
+
+  // /translate enforces its own concurrent body-read cap without blocking Chat/Responses
+  const openTranslateRequests: http.ClientRequest[] = [];
+  const openedTranslate: Promise<void>[] = [];
+  for (let index = 0; index < 4; index += 1) {
+    openedTranslate.push(
+      new Promise<void>((resolve) => {
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/translate',
+          headers: {
+            host: '127.0.0.1:' + port,
+            authorization: 'Bearer local-secret',
+            'content-type': 'application/json',
+            'transfer-encoding': 'chunked',
+          },
+        });
+        req.on('error', () => undefined);
+        req.write('{', () => resolve());
+        openTranslateRequests.push(req);
+      }),
+    );
+  }
+  await Promise.all(openedTranslate);
+  await new Promise<void>((resolve) => setTimeout(resolve, 25));
+
+  try {
+    const fifthTranslate = await authorizedFetch(base + '/translate', {
+      method: 'POST',
+      body: JSON.stringify({ text: 'Busy translate' }),
+    });
+    assert.equal(fifthTranslate.status, 429);
+    const fifthTranslateBody = (await fifthTranslate.json()) as { error: { code: string } };
+    assert.equal(fifthTranslateBody.error.code, 'rate_limit_exceeded');
+
+    // Chat/Responses must NOT be blocked by /translate concurrent body-read cap
+    const chatWhileTranslateBusy = await authorizedFetch(base + '/v1/chat/completions', {
+      method: 'POST',
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'Still works' }] }),
+    });
+    assert.equal(chatWhileTranslateBusy.status, 200);
+  } finally {
+    for (const req of openTranslateRequests) {
+      req.destroy();
+    }
+  }
 });
 
 test('maps moderation to content_filter on sync and streaming Chat completions', async (context) => {

@@ -1831,7 +1831,7 @@ test('stop ends stdin and terminates a real wrapper child and grandchild process
 
   let grandchildPid = 0;
   try {
-    for (let attempt = 0; attempt < 100; attempt += 1) {
+    for (let attempt = 0; attempt < 400; attempt += 1) {
       try {
         const raw = (await readFile(grandchildPidFile, 'utf8')).trim();
         const parsed = Number(raw);
@@ -2144,6 +2144,82 @@ test('unsubscribes late thread/start responses after RPC timeout and clears hand
     }),
   );
   assert.equal(sent.length, sentBeforeLateAfterStop);
+});
+
+test('handleExit terminates a live wrapper child and grandchild process tree', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-exit-tree-'));
+  const grandchildPidFile = path.join(dir, 'grandchild.pid');
+  const grandchildScript = path.join(dir, 'grandchild.mjs');
+  const wrapperScript = path.join(dir, 'wrapper.mjs');
+  await writeFile(grandchildScript, 'setInterval(() => {}, 10_000);\n', 'utf8');
+  await writeFile(
+    wrapperScript,
+    [
+      "import { spawn } from 'node:child_process';",
+      "import { writeFileSync } from 'node:fs';",
+      `const child = spawn(process.execPath, [${JSON.stringify(grandchildScript)}], { stdio: 'ignore', windowsHide: true });`,
+      `writeFileSync(${JSON.stringify(grandchildPidFile)}, String(child.pid), 'utf8');`,
+      'process.stdin.resume();',
+      'setInterval(() => {}, 10_000);',
+    ].join('\n'),
+    'utf8',
+  );
+
+  const client = new CodexAppServerClient(clientConfig(), () => undefined);
+  const child = spawn(process.execPath, [wrapperScript], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const harness = client as unknown as {
+    child: typeof child | null;
+    handleExit(error: Error, target: typeof child): void;
+  };
+  harness.child = child;
+
+  let grandchildPid = 0;
+  try {
+    for (let attempt = 0; attempt < 400; attempt += 1) {
+      try {
+        const raw = (await readFile(grandchildPidFile, 'utf8')).trim();
+        const parsed = Number(raw);
+        if (Number.isInteger(parsed) && parsed > 0) {
+          grandchildPid = parsed;
+          break;
+        }
+      } catch {
+        // Wait for wrapper to spawn grandchild and write PID file.
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(grandchildPid > 0, 'expected wrapper to write grandchild PID');
+    assert.equal(isProcessAlive(grandchildPid), true);
+
+    harness.handleExit(new Error('stdin broken'), child);
+    await client.stop();
+
+    let grandchildAlive = isProcessAlive(grandchildPid);
+    for (let attempt = 0; grandchildAlive && attempt < 40; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      grandchildAlive = isProcessAlive(grandchildPid);
+    }
+    assert.equal(grandchildAlive, false, 'grandchild process should be terminated by handleExit');
+  } finally {
+    if (grandchildPid > 0 && isProcessAlive(grandchildPid)) {
+      try {
+        process.kill(grandchildPid, 'SIGKILL');
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    if (!child.killed) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 function isProcessAlive(pid: number): boolean {

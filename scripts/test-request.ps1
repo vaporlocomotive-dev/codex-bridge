@@ -59,7 +59,7 @@ if (-not [int]::TryParse($rawPort, [ref]$portNumber) -or $portNumber -lt 1 -or $
 }
 $port = [string]$portNumber
 $homeDirectory = Resolve-RootPath $root (Get-EnvValue "CODEX_BRIDGE_HOME" "CODEX_TRANSLATOR_HOME" $root)
-$dataDirectory = Resolve-RootPath $root (Get-EnvValue "CODEX_BRIDGE_DATA_DIR" "CODEX_TRANSLATOR_DATA_DIR" (Join-Path $homeDirectory "data"))
+$dataDirectory = Resolve-RootPath $homeDirectory (Get-EnvValue "CODEX_BRIDGE_DATA_DIR" "CODEX_TRANSLATOR_DATA_DIR" (Join-Path $homeDirectory "data"))
 $tokenPath = Join-Path $dataDirectory "token.txt"
 $token = (Get-EnvValue "CODEX_BRIDGE_TOKEN" "CODEX_TRANSLATOR_TOKEN" "").Trim()
 if (-not $token -and (Test-Path -LiteralPath $tokenPath -PathType Leaf)) {

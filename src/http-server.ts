@@ -99,6 +99,7 @@ export function createHttpServer(
   const extraSecrets = localToken ? [localToken] : [];
   const maxConcurrentBodyReads = Math.max(4, config.maxConcurrentGenerations * 2);
   let activeBodyReads = 0;
+  let activeTranslateBodyReads = 0;
 
   const server = http.createServer((request, response) => {
     void route(request, response).catch((error) =>
@@ -114,7 +115,19 @@ export function createHttpServer(
     request: IncomingMessage,
     limit: number,
     timeoutMs: number,
+    pool: 'generation' | 'translate' = 'generation',
   ): Promise<JsonObject> {
+    if (pool === 'translate') {
+      if (activeTranslateBodyReads >= maxConcurrentBodyReads) {
+        throw new TranslationQueueFullError();
+      }
+      activeTranslateBodyReads += 1;
+      try {
+        return await readObject(request, limit, timeoutMs);
+      } finally {
+        activeTranslateBodyReads = Math.max(0, activeTranslateBodyReads - 1);
+      }
+    }
     if (activeBodyReads >= maxConcurrentBodyReads) {
       throw new GenerationQueueFullError();
     }
@@ -272,11 +285,12 @@ export function createHttpServer(
 
     if (method === 'POST' && (pathname === '/translate' || pathname === '/v1/translate')) {
       validateJsonContentType(request);
-      const body = await readJson<TranslationRequest>(
+      const body = (await readBoundedObject(
         request,
         Math.min(config.bodyLimitBytes, MAX_TRANSLATE_BODY_LIMIT_BYTES),
         config.requestTimeoutMs,
-      );
+        'translate',
+      )) as unknown as TranslationRequest;
       const abortController = requestAbortController(request, response);
       const result = await translations.translate(body, abortController.signal);
       const isSingle = typeof body.text === 'string';

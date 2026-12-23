@@ -498,6 +498,8 @@ export class CodexAppServerClient implements StructuredRunner {
   private readonly turns = new Map<string, TurnWaiter>();
   private readonly pendingTerminations = new Set<Promise<void>>();
   private stopping = false;
+  private statusEpoch = 0;
+  private statusRefreshPromise: Promise<void> | null = null;
   private status: AppStatus = { ready: false, authMode: null, planType: null };
   private modelCatalog: { models: CodexModel[]; expiresAt: number } | null = null;
   private modelCatalogPromise: Promise<CodexModel[]> | null = null;
@@ -509,8 +511,8 @@ export class CodexAppServerClient implements StructuredRunner {
 
   async getStatus(): Promise<AppStatus> {
     try {
-      await this.ensureStarted();
-      if (!this.status.ready && this.child) {
+      const startedNow = await this.ensureStarted();
+      if (!startedNow && !this.status.ready && this.child) {
         await this.refreshAccountStatus();
       }
       return { ...this.status };
@@ -525,8 +527,8 @@ export class CodexAppServerClient implements StructuredRunner {
   }
 
   async listModels(): Promise<CodexModel[]> {
-    await this.ensureStarted();
-    if (!this.status.ready && this.child) {
+    const startedNow = await this.ensureStarted();
+    if (!startedNow && !this.status.ready && this.child) {
       await this.refreshAccountStatus();
     }
     if (!this.status.ready) {
@@ -779,6 +781,18 @@ export class CodexAppServerClient implements StructuredRunner {
         'turn/start',
         turnParams,
         20_000,
+        (lateResult) => {
+          const lateTurnId = nonEmptyString(
+            (lateResult as { turn?: { id?: unknown } } | undefined)?.turn?.id,
+          );
+          if (lateTurnId && this.child && !this.stopping) {
+            void this.request(
+              'turn/interrupt',
+              { threadId, turnId: lateTurnId },
+              5_000,
+            ).catch(() => undefined);
+          }
+        },
       ).then(
         (startedTurn) => {
           interruptState.turnStartSettled = true;
@@ -832,6 +846,8 @@ export class CodexAppServerClient implements StructuredRunner {
   async stop(): Promise<void> {
     this.stopping = true;
     this.startupEpoch += 1;
+    this.statusEpoch += 1;
+    this.statusRefreshPromise = null;
     const child = this.child;
     this.child = null;
     this.lineReader?.close();
@@ -868,6 +884,8 @@ export class CodexAppServerClient implements StructuredRunner {
   }
 
   private invalidateAuthState(): void {
+    this.statusEpoch += 1;
+    this.statusRefreshPromise = null;
     this.status = {
       ready: false,
       authMode: null,
@@ -877,18 +895,20 @@ export class CodexAppServerClient implements StructuredRunner {
     this.clearModelCatalog();
   }
 
-  private async ensureStarted(): Promise<void> {
+  private async ensureStarted(): Promise<boolean> {
     if (this.child && this.startPromise === null) {
-      return;
+      return false;
     }
     if (this.startPromise) {
-      return this.startPromise;
+      await this.startPromise;
+      return true;
     }
     const epoch = ++this.startupEpoch;
     const starting = this.startInternal(epoch);
     this.startPromise = starting;
     try {
       await starting;
+      return true;
     } catch (error) {
       const normalized = error instanceof Error ? error : new Error(String(error));
       let childToTerminate: ChildProcessWithoutNullStreams | null = null;
@@ -973,31 +993,48 @@ export class CodexAppServerClient implements StructuredRunner {
     expectedChild: ChildProcessWithoutNullStreams | null = this.child,
     expectedEpoch = this.startupEpoch,
   ): Promise<void> {
-    const account = await this.request<unknown>('account/read', { refreshToken: false }, timeoutMs);
-    if (
-      this.stopping ||
-      this.startupEpoch !== expectedEpoch ||
-      (expectedChild !== null && this.child !== expectedChild)
-    ) {
-      throw new Error('Codex app-server stopped');
+    if (this.statusRefreshPromise && expectedEpoch === this.startupEpoch) {
+      return this.statusRefreshPromise;
     }
-    if (!account || typeof account !== 'object' || Array.isArray(account)) {
-      throw new CodexProtocolError('Codex returned an invalid account status');
+    const capturedStatusEpoch = this.statusEpoch;
+    const refresh = (async () => {
+      const account = await this.request<unknown>('account/read', { refreshToken: false }, timeoutMs);
+      if (
+        this.stopping ||
+        this.startupEpoch !== expectedEpoch ||
+        (expectedChild !== null && this.child !== expectedChild)
+      ) {
+        throw new Error('Codex app-server stopped');
+      }
+      if (!account || typeof account !== 'object' || Array.isArray(account)) {
+        throw new CodexProtocolError('Codex returned an invalid account status');
+      }
+      if (this.statusEpoch !== capturedStatusEpoch) {
+        return;
+      }
+      const record = account as { account?: unknown; requiresOpenaiAuth?: unknown };
+      const requiresOpenaiAuth =
+        typeof record.requiresOpenaiAuth === 'boolean' ? record.requiresOpenaiAuth : true;
+      const accountRecord =
+        record.account && typeof record.account === 'object' && !Array.isArray(record.account)
+          ? (record.account as { type?: unknown; planType?: unknown })
+          : null;
+      const ready = requiresOpenaiAuth ? accountRecord !== null : true;
+      this.status = {
+        ready,
+        authMode: typeof accountRecord?.type === 'string' ? accountRecord.type : null,
+        planType: typeof accountRecord?.planType === 'string' ? accountRecord.planType : null,
+        error: ready ? undefined : 'Run npm run codex:login before using Codex Bridge',
+      };
+    })();
+    this.statusRefreshPromise = refresh;
+    try {
+      await refresh;
+    } finally {
+      if (this.statusRefreshPromise === refresh) {
+        this.statusRefreshPromise = null;
+      }
     }
-    const record = account as { account?: unknown; requiresOpenaiAuth?: unknown };
-    const requiresOpenaiAuth =
-      typeof record.requiresOpenaiAuth === 'boolean' ? record.requiresOpenaiAuth : true;
-    const accountRecord =
-      record.account && typeof record.account === 'object' && !Array.isArray(record.account)
-        ? (record.account as { type?: unknown; planType?: unknown })
-        : null;
-    const ready = requiresOpenaiAuth ? accountRecord !== null : true;
-    this.status = {
-      ready,
-      authMode: typeof accountRecord?.type === 'string' ? accountRecord.type : null,
-      planType: typeof accountRecord?.planType === 'string' ? accountRecord.planType : null,
-      error: ready ? undefined : 'Run npm run codex:login before using Codex Bridge',
-    };
   }
 
   private request<T = unknown>(
@@ -1094,7 +1131,20 @@ export class CodexAppServerClient implements StructuredRunner {
       clearTimeout(pending.timer);
       this.pending.delete(message.id);
       if (message.error) {
-        pending.reject(new Error(message.error.message ?? 'Codex JSON-RPC error'));
+        const errRecord = message.error as Record<string, unknown>;
+        const dataRecord =
+          errRecord.data && typeof errRecord.data === 'object' && !Array.isArray(errRecord.data)
+            ? (errRecord.data as Record<string, unknown>)
+            : undefined;
+        const codexErrorInfo = errRecord.codexErrorInfo ?? dataRecord?.codexErrorInfo;
+        const mapped = mapTurnError(
+          { message: errRecord.message, codexErrorInfo },
+          'Codex JSON-RPC error',
+        );
+        if (mapped instanceof CodexAuthenticationError && !this.stopping) {
+          this.invalidateAuthState();
+        }
+        pending.reject(mapped);
       } else {
         pending.resolve(message.result);
       }
@@ -1427,6 +1477,8 @@ export class CodexAppServerClient implements StructuredRunner {
     this.child = null;
     this.lineReader?.close();
     this.lineReader = null;
+    this.statusEpoch += 1;
+    this.statusRefreshPromise = null;
     if (!child.killed) {
       void this.terminateChildTracked(child);
     }

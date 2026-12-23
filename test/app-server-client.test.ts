@@ -2222,6 +2222,142 @@ test('handleExit terminates a live wrapper child and grandchild process tree', a
   }
 });
 
+test('coalesces refreshAccountStatus, discards stale auth revival, and maps JSON-RPC codexErrorInfo', async () => {
+  const sent: Array<Record<string, unknown>> = [];
+  const client = new CodexAppServerClient(clientConfig(), () => undefined);
+  const harness = client as unknown as {
+    child: { stdin: { writable: boolean; write(line: string): void }; killed: boolean; kill(): void } | null;
+    status: { ready: boolean; authMode: string | null; planType: string | null; error?: string };
+    handleLine(line: string): void;
+    invalidateAuthState(): void;
+    refreshAccountStatus(): Promise<void>;
+    request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown>;
+  };
+  harness.child = {
+    killed: false,
+    kill() {
+      this.killed = true;
+    },
+    stdin: {
+      writable: true,
+      write(line: string) {
+        sent.push(JSON.parse(line) as Record<string, unknown>);
+      },
+    },
+  };
+
+  // Concurrent refreshAccountStatus calls coalesce into one account/read RPC.
+  const firstRefresh = harness.refreshAccountStatus();
+  const secondRefresh = harness.refreshAccountStatus();
+  assert.equal(sent.filter((msg) => msg.method === 'account/read').length, 1);
+
+  // If auth is invalidated while account/read is in flight, stale ready=true must NOT revive auth.
+  harness.invalidateAuthState();
+  const accountRead = sent.find((msg) => msg.method === 'account/read');
+  assert.ok(accountRead && typeof accountRead.id === 'number');
+  harness.handleLine(
+    JSON.stringify({
+      id: accountRead.id,
+      result: { account: { type: 'chatgpt', planType: 'plus' }, requiresOpenaiAuth: true },
+    }),
+  );
+  await Promise.all([firstRefresh, secondRefresh]);
+  assert.equal(harness.status.ready, false);
+
+  // JSON-RPC error with codexErrorInfo maps to typed error and invalidates auth on Unauthorized.
+  harness.status = { ready: true, authMode: 'chatgpt', planType: 'plus' };
+  const authRpc = harness.request('model/list', {}, 5_000);
+  const modelListMsg = sent.find((msg) => msg.method === 'model/list');
+  assert.ok(modelListMsg && typeof modelListMsg.id === 'number');
+  harness.handleLine(
+    JSON.stringify({
+      id: modelListMsg.id,
+      error: { message: 'token expired', data: { codexErrorInfo: 'Unauthorized' } },
+    }),
+  );
+  await assert.rejects(authRpc, CodexAuthenticationError);
+  assert.equal(harness.status.ready, false);
+
+  const rateRpc = harness.request('thread/start', {}, 5_000);
+  const threadMsg = sent.find((msg) => msg.method === 'thread/start');
+  assert.ok(threadMsg && typeof threadMsg.id === 'number');
+  harness.handleLine(
+    JSON.stringify({
+      id: threadMsg.id,
+      error: { message: 'slow down', data: { codexErrorInfo: 'RateLimitExceeded' } },
+    }),
+  );
+  await assert.rejects(rateRpc, CodexRateLimitError);
+});
+
+test('sends turn/interrupt when turn/start responds late after RPC timeout', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sent: Array<Record<string, unknown>> = [];
+  const client = new CodexAppServerClient(clientConfig({ requestTimeoutMs: 60_000 }), () => undefined);
+  const harness = client as unknown as {
+    child: { stdin: { writable: boolean; write(line: string): void }; killed: boolean; kill(): void } | null;
+    status: { ready: boolean; authMode: string | null; planType: string | null };
+    modelCatalog: { models: CodexModel[]; expiresAt: number } | null;
+    handleLine(line: string): void;
+  };
+  harness.child = {
+    killed: false,
+    kill() {
+      this.killed = true;
+    },
+    stdin: {
+      writable: true,
+      write(line: string) {
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        sent.push(msg);
+        if (msg.method === 'thread/start' && typeof msg.id === 'number') {
+          queueMicrotask(() => {
+            harness.handleLine(
+              JSON.stringify({ id: msg.id, result: { thread: { id: 'thread-late-turn' } } }),
+            );
+          });
+        }
+      },
+    },
+  };
+  harness.status = { ready: true, authMode: 'chatgpt', planType: 'plus' };
+  harness.modelCatalog = {
+    models: [
+      {
+        id: 'gpt-5.6-codex',
+        model: 'gpt-5.6-codex',
+        displayName: 'GPT-5.6 Codex',
+        isDefault: true,
+        supportedReasoningEfforts: [{ reasoningEffort: 'low' }],
+      },
+    ],
+    expiresAt: Date.now() + 60_000,
+  };
+
+  const run = client.runText('hello', { id: 'gpt-5.6-codex', model: 'gpt-5.6-codex' });
+  let turnStart: Record<string, unknown> | undefined;
+  for (let tick = 0; tick < 20 && !turnStart; tick += 1) {
+    await Promise.resolve();
+    turnStart = sent.find((msg) => msg.method === 'turn/start');
+  }
+  assert.ok(turnStart && typeof turnStart.id === 'number');
+
+  // Note: waitForTurn uses requestTimeoutMs (10_000 in clientConfig), so use a longer requestTimeoutMs
+  // or tick past turn/start RPC timeout (20_000).
+  t.mock.timers.tick(20_000);
+  await assert.rejects(run);
+
+  harness.handleLine(
+    JSON.stringify({ id: turnStart.id, result: { turn: { id: 'turn-late-1' } } }),
+  );
+  const interrupt = sent.find(
+    (msg) =>
+      msg.method === 'turn/interrupt' &&
+      (msg.params as Record<string, unknown> | undefined)?.turnId === 'turn-late-1',
+  );
+  assert.ok(interrupt, 'expected late turn/start response to trigger turn/interrupt');
+});
+
 function isProcessAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);

@@ -33,6 +33,7 @@ class MicroBatcher<T> {
   private pending: Array<QueueEntry<T>> = [];
   private timer: NodeJS.Timeout | null = null;
   private readonly activeKeys = new Set<string>();
+  private lastFlushedKey: string | undefined;
 
   constructor(
     private readonly maxItems: number,
@@ -161,9 +162,23 @@ class MicroBatcher<T> {
     return entries;
   }
 
+  private nextEligibleKey(): string | undefined {
+    const keys = this.eligibleKeys();
+    if (keys.length === 0) {
+      return undefined;
+    }
+    if (this.lastFlushedKey !== undefined) {
+      const index = keys.indexOf(this.lastFlushedKey);
+      if (index >= 0) {
+        return keys[(index + 1) % keys.length];
+      }
+    }
+    return keys[0];
+  }
+
   private flush(): void {
     while (this.activeKeys.size < this.maxConcurrentFlushes) {
-      const key = this.eligibleKeys()[0];
+      const key = this.nextEligibleKey();
       if (key === undefined) {
         return;
       }
@@ -171,6 +186,7 @@ class MicroBatcher<T> {
       if (entries.length === 0) {
         return;
       }
+      this.lastFlushedKey = key;
       this.activeKeys.add(key);
       void this.processEntries(key, entries);
     }

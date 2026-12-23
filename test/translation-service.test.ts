@@ -749,6 +749,89 @@ test('splits concurrent large translation items across batches when aggregate ch
   }
 });
 
+test('rotates eligible model keys round-robin so sustained bursts do not starve another model', async (context) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-fair-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+
+  const models: CodexModel[] = [
+    {
+      id: 'gpt-5.6-a',
+      model: 'gpt-5.6-a',
+      displayName: 'GPT-5.6 A',
+      isDefault: true,
+      supportedReasoningEfforts: [{ reasoningEffort: 'low' }],
+    },
+    {
+      id: 'gpt-5.6-b',
+      model: 'gpt-5.6-b',
+      displayName: 'GPT-5.6 B',
+      isDefault: false,
+      supportedReasoningEfforts: [{ reasoningEffort: 'low' }],
+    },
+  ];
+  const order: string[] = [];
+  const gates = [deferred<void>(), deferred<void>(), deferred<void>()];
+  let callIndex = 0;
+
+  const runner: StructuredRunner = {
+    async listModels() {
+      return models;
+    },
+    async resolveModel(requested) {
+      return models.find((m) => m.id === requested) ?? models[0]!;
+    },
+    async runStructured(_prompt, _schema, selection) {
+      const idx = callIndex++;
+      order.push(selection.id);
+      const gate = gates[idx];
+      if (gate) {
+        await gate.promise;
+      }
+      return JSON.stringify({ translations: ['ok-' + idx] });
+    },
+    async runText() {
+      throw new Error('unused');
+    },
+  };
+
+  const config = {
+    ...testConfig(directory),
+    maxBatchItems: 1,
+    maxConcurrentGenerations: 1,
+    batchWindowMs: 0,
+    cachePersistent: false,
+  };
+  const cache = new TranslationCache(config.cacheFile, 100, false);
+  await cache.initialize();
+  const service = new TranslationService(config, runner, cache);
+
+  // Queue two items for Model A (overflowing maxBatchItems=1) and one item for Model B.
+  const a1 = service.translate({ text: 'a1', model: 'gpt-5.6-a' });
+  const a2 = service.translate({ text: 'a2', model: 'gpt-5.6-a' });
+  const b1 = service.translate({ text: 'b1', model: 'gpt-5.6-b' });
+
+  for (let i = 0; i < 50 && order.length < 1; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(order[0], 'gpt-5.6-a');
+  gates[0]!.resolve();
+
+  // Next flush must pick Model B instead of starving it behind Model A's overflow.
+  for (let i = 0; i < 50 && order.length < 2; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(order[1], 'gpt-5.6-b');
+  gates[1]!.resolve();
+
+  for (let i = 0; i < 50 && order.length < 3; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(order[2], 'gpt-5.6-a');
+  gates[2]!.resolve();
+
+  await Promise.all([a1, a2, b1]);
+});
+
 function deferred<T>(): {
   promise: Promise<T>;
   resolve: (value?: T | PromiseLike<T>) => void;

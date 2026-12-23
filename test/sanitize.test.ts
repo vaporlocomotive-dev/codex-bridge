@@ -159,3 +159,42 @@ test('redacts spaced POSIX paths and file URLs without swallowing trailing prose
     );
   }
 });
+
+test('strips ANSI and control characters before secret and path redaction and covers extra file URI/POSIX roots', () => {
+  assert.equal(
+    redactSensitiveText('token=tok_ab\x1b[0mcdef', ['tok_abcdef']),
+    'token=[REDACTED]',
+  );
+  assert.equal(
+    redactSensitiveText('token=tok_ab\u0000cdef', ['tok_abcdef']),
+    'token=[REDACTED]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed C:\x1b[0m\\Users\\alice\\secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed /Users\x1b[0m/alice/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://localhost/Users/alice/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://fileserver/share/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('error,/Users/alice/secret.txt')),
+    'error,[path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Open /private/var/folders/x/secret.txt and /private/tmp/a.txt')),
+    'Open [path] and [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('WSL /mnt/c/Users/alice/secret.txt failed')),
+    'WSL [path] failed',
+  );
+});

@@ -1666,6 +1666,20 @@ test('supports Structured Outputs json_schema on Chat and Responses and rejects 
       },
       match: /only supports local "#" \$dynamicRef references/i,
     },
+    {
+      path: '/v1/responses',
+      body: {
+        input: 'Hi',
+        text: {
+          format: {
+            type: 'json_schema',
+            name: 'ext_rec_ref',
+            schema: { $recursiveRef: 'https://example.com/schema.json' },
+          },
+        },
+      },
+      match: /only supports local "#" \$recursiveRef references/i,
+    },
   ];
   for (const entry of invalidFormats) {
     const res = await authorizedFetch(base + entry.path, {

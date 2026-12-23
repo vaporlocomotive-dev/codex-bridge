@@ -476,9 +476,13 @@ async function readJson<T>(
 ): Promise<T> {
   const rawContentLength = request.headers['content-length'];
   if (rawContentLength !== undefined) {
-    const contentLength = Number(rawContentLength);
-    if (!Number.isFinite(contentLength) || contentLength < 0) {
+    const trimmedLength = String(rawContentLength).trim();
+    if (!/^[0-9]+$/.test(trimmedLength)) {
       throw new InputError('Content-Length header is invalid');
+    }
+    const contentLength = Number(trimmedLength);
+    if (!Number.isSafeInteger(contentLength)) {
+      throw new PayloadTooLargeError();
     }
     if (contentLength > limit) {
       throw new PayloadTooLargeError();
@@ -922,7 +926,7 @@ function validateJsonSchemaBounds(
         continue;
       }
       if (
-        (key === '$ref' || key === '$dynamicRef') &&
+        (key === '$ref' || key === '$dynamicRef' || key === '$recursiveRef') &&
         typeof child === 'string' &&
         !child.startsWith('#')
       ) {

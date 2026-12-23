@@ -17,6 +17,7 @@ const OS_ERROR_CODES = new Set([
 ]);
 
 const ANSI_ESCAPE_PATTERN = /\x1B\[[0-?]*[ -/]*[@-~]|\x1B\][^\u0007\x1B]*(?:\u0007|\x1B\\)/g;
+const CONTROL_CHARS_EXCEPT_NEWLINE_TAB_PATTERN = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
 const AUTHORIZATION_HEADER_PATTERN = /Authorization:[ \t]*[^\r\n]+/gi;
 const BEARER_TOKEN_PATTERN = /\bBearer[ \t]+[^\s"'`,;)}\]]+/gi;
 const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
@@ -29,8 +30,16 @@ const WINDOWS_DRIVE_PATH_PATTERN =
   /(^|[^A-Za-z0-9_])[A-Za-z]:(?:\\(?:[^\s\\/"'`,;}\]:](?:[^\s\\/"'`,;}\]:]| [^\s\\/"'`,;}\]:]|\\[^\s\\/"'`,;}\]:])*\\[^\s"'`,;)}\]]*|[^\s"'`,;)}\]]+)|\/(?:[^\s\\/"'`,;}\]:](?:[^\s\\/"'`,;}\]:]| [^\s\\/"'`,;}\]:]|\/[^\s\\/"'`,;}\]:])*\/[^\s"'`,;)}\]]*|[^\s"'`,;)}\]]+))/g;
 const UNC_PATH_PATTERN =
   /(^|[^\\])\\\\(?:[^\s\\/"'`,;}\]:](?:[^\s\\/"'`,;}\]:]| [^\s\\/"'`,;}\]:]|\\[^\s\\/"'`,;}\]:])*\\[^\s"'`,;)}\]]*|[^\s\\"'`,;)}\]][^\s"'`,;)}\]]*)/g;
+const FILE_UNC_PATH_PATTERN =
+  /(^|[\s"'`(=:,;\[{])file:\/\/(?!\/|localhost(?:\/|$))[^\s\\/"'`,;)}\]:]+\/(?:[^\s\\/"'`,;)}\]:](?:[^\s\\/"'`,;)}\]:]| [^\s\\/"'`,;)}\]:]|\/[^\s\\/"'`,;)}\]:])*\/[^\s"'`,;)}\]]*|[^\s"'`,;)}\]]+)/gi;
 const POSIX_SENSITIVE_PATH_PATTERN =
-  /(^|[\s"'`(=:])(?:file:\/\/)?\/(?:Users|home|var|tmp|etc|opt|proc|root)\/(?:[^\s\\/"'`,;)}\]:](?:[^\s\\/"'`,;)}\]:]| [^\s\\/"'`,;)}\]:]|\/[^\s\\/"'`,;)}\]:])*\/[^\s"'`,;)}\]]*|[^\s"'`,;)}\]]+)/g;
+  /(^|[\s"'`(=:,;\[{])(?:file:\/\/(?:localhost)?)?\/(?:Users|home|var|tmp|etc|opt|proc|root|private\/(?:var|tmp)|mnt\/[A-Za-z])\/(?:[^\s\\/"'`,;)}\]:](?:[^\s\\/"'`,;)}\]:]| [^\s\\/"'`,;)}\]:]|\/[^\s\\/"'`,;)}\]:])*\/[^\s"'`,;)}\]]*|[^\s"'`,;)}\]]+)/g;
+
+function stripEscapesAndControls(text: string): string {
+  return text
+    .replace(ANSI_ESCAPE_PATTERN, '')
+    .replace(CONTROL_CHARS_EXCEPT_NEWLINE_TAB_PATTERN, '');
+}
 
 export interface RedactOptions {
   preserveNewlines?: boolean;
@@ -44,7 +53,7 @@ export function redactSensitiveText(
   extraSecrets: readonly string[] = [],
   options: RedactOptions = {},
 ): string {
-  let sanitized = text;
+  let sanitized = stripEscapesAndControls(text);
   const secrets = [...new Set(extraSecrets.filter((secret) => secret.length > 0))].sort(
     (left, right) => right.length - left.length,
   );
@@ -53,18 +62,16 @@ export function redactSensitiveText(
   }
 
   sanitized = sanitized
-    .replace(ANSI_ESCAPE_PATTERN, '')
     .replace(AUTHORIZATION_HEADER_PATTERN, 'Authorization: [REDACTED]')
     .replace(BEARER_TOKEN_PATTERN, 'Bearer [REDACTED]')
     .replace(JWT_PATTERN, '[REDACTED]')
     .replace(API_KEY_PATTERN, '[REDACTED]');
 
   if (options.preserveNewlines) {
-    return sanitized.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim();
+    return sanitized.trim();
   }
   return sanitized
     .replace(/[\r\n\t]+/g, ' ')
-    .replace(/[\u0000-\u001F\u007F]/g, '')
     .trim();
 }
 
@@ -80,11 +87,12 @@ export function sanitizePublicErrorMessage(
     return 'Internal server error';
   }
 
-  const raw = error instanceof Error ? error.message : String(error);
+  const raw = stripEscapesAndControls(error instanceof Error ? error.message : String(error));
   const withoutStack = raw.replace(STACK_FRAME_PATTERN, '');
   const withoutPaths = withoutStack
     .replace(WINDOWS_DRIVE_PATH_PATTERN, '$1[path]')
     .replace(UNC_PATH_PATTERN, '$1[path]')
+    .replace(FILE_UNC_PATH_PATTERN, '$1[path]')
     .replace(POSIX_SENSITIVE_PATH_PATTERN, '$1[path]');
 
   const cleaned = redactSensitiveText(withoutPaths, extraSecrets);

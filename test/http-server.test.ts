@@ -1901,7 +1901,7 @@ test('accepts OpenAI null and no-op defaults, Responses temperature/top_p parity
 });
 
 test('enforces route-scoped body limits, concurrent body-read cap, and JSON Content-Type', async (context) => {
-  const { base, port } = await startFixture(context, {
+  const { base, port, server } = await startFixture(context, {
     bodyLimitBytes: 2 * 1024 * 1024,
     maxConcurrentGenerations: 2,
   });
@@ -1953,31 +1953,7 @@ test('enforces route-scoped body limits, concurrent body-read cap, and JSON Cont
   assert.equal(chatLarge.status, 200);
 
   // Concurrent body-read cap: maxConcurrentGenerations=2 -> maxConcurrentBodyReads=4
-  const openRequests: http.ClientRequest[] = [];
-  const opened: Promise<void>[] = [];
-  for (let index = 0; index < 4; index += 1) {
-    opened.push(
-      new Promise<void>((resolve) => {
-        const req = http.request({
-          hostname: '127.0.0.1',
-          port,
-          method: 'POST',
-          path: '/v1/chat/completions',
-          headers: {
-            host: '127.0.0.1:' + port,
-            authorization: 'Bearer local-secret',
-            'content-type': 'application/json',
-            'transfer-encoding': 'chunked',
-          },
-        });
-        req.on('error', () => undefined);
-        req.write('{', () => resolve());
-        openRequests.push(req);
-      }),
-    );
-  }
-  await Promise.all(opened);
-  await new Promise<void>((resolve) => setTimeout(resolve, 25));
+  const openRequests = await openSaturatedBodyReads(server, port, '/v1/chat/completions', 4);
 
   try {
     const fifthChat = await authorizedFetch(base + '/v1/chat/completions', {
@@ -2001,31 +1977,7 @@ test('enforces route-scoped body limits, concurrent body-read cap, and JSON Cont
   }
 
   // /translate enforces its own concurrent body-read cap without blocking Chat/Responses
-  const openTranslateRequests: http.ClientRequest[] = [];
-  const openedTranslate: Promise<void>[] = [];
-  for (let index = 0; index < 4; index += 1) {
-    openedTranslate.push(
-      new Promise<void>((resolve) => {
-        const req = http.request({
-          hostname: '127.0.0.1',
-          port,
-          method: 'POST',
-          path: '/translate',
-          headers: {
-            host: '127.0.0.1:' + port,
-            authorization: 'Bearer local-secret',
-            'content-type': 'application/json',
-            'transfer-encoding': 'chunked',
-          },
-        });
-        req.on('error', () => undefined);
-        req.write('{', () => resolve());
-        openTranslateRequests.push(req);
-      }),
-    );
-  }
-  await Promise.all(openedTranslate);
-  await new Promise<void>((resolve) => setTimeout(resolve, 25));
+  const openTranslateRequests = await openSaturatedBodyReads(server, port, '/translate', 4);
 
   try {
     const fifthTranslate = await authorizedFetch(base + '/translate', {
@@ -2461,36 +2413,12 @@ test('returns Connection: close on 413 and 408 without draining stalled 408 bodi
 });
 
 test('releases activeBodyReads immediately when clients close prematurely mid-body', async (context) => {
-  const { base, port } = await startFixture(context, {
+  const { base, port, server } = await startFixture(context, {
     maxConcurrentGenerations: 2,
     requestTimeoutMs: 10_000,
   });
 
-  const openRequests: http.ClientRequest[] = [];
-  const opened: Promise<void>[] = [];
-  for (let index = 0; index < 4; index += 1) {
-    opened.push(
-      new Promise<void>((resolve) => {
-        const req = http.request({
-          hostname: '127.0.0.1',
-          port,
-          method: 'POST',
-          path: '/v1/chat/completions',
-          headers: {
-            host: '127.0.0.1:' + port,
-            authorization: 'Bearer local-secret',
-            'content-type': 'application/json',
-            'transfer-encoding': 'chunked',
-          },
-        });
-        req.on('error', () => undefined);
-        req.write('{', () => resolve());
-        openRequests.push(req);
-      }),
-    );
-  }
-  await Promise.all(opened);
-  await new Promise<void>((resolve) => setTimeout(resolve, 25));
+  const openRequests = await openSaturatedBodyReads(server, port, '/v1/chat/completions', 4);
 
   const saturated = await authorizedFetch(base + '/v1/chat/completions', {
     method: 'POST',
@@ -2714,7 +2642,7 @@ test('maps typed errors with sendError parity on Chat and Responses SSE', async 
 });
 
 test('returns Connection: close and valid error JSON on unread POST bodies for 401, 403, 415, and saturated 429', async (context) => {
-  const { port } = await startFixture(context, {
+  const { port, server } = await startFixture(context, {
     maxConcurrentGenerations: 2,
     requestTimeoutMs: 10_000,
   });
@@ -2775,31 +2703,7 @@ test('returns Connection: close and valid error JSON on unread POST bodies for 4
   }
 
   // Saturate activeBodyReads (maxConcurrentGenerations=2 -> maxConcurrentBodyReads=4)
-  const openRequests: http.ClientRequest[] = [];
-  const opened: Promise<void>[] = [];
-  for (let index = 0; index < 4; index += 1) {
-    opened.push(
-      new Promise<void>((resolve) => {
-        const req = http.request({
-          hostname: '127.0.0.1',
-          port,
-          method: 'POST',
-          path: '/v1/chat/completions',
-          headers: {
-            host: '127.0.0.1:' + port,
-            authorization: 'Bearer local-secret',
-            'content-type': 'application/json',
-            'transfer-encoding': 'chunked',
-          },
-        });
-        req.on('error', () => undefined);
-        req.write('{', () => resolve());
-        openRequests.push(req);
-      }),
-    );
-  }
-  await Promise.all(opened);
-  await new Promise<void>((resolve) => setTimeout(resolve, 25));
+  const openRequests = await openSaturatedBodyReads(server, port, '/v1/chat/completions', 4);
 
   try {
     const res429 = await rawHttpRequest(port, {
@@ -3089,6 +2993,59 @@ function parseTypedEvents(value: string): Array<{ type: string; data: any }> {
       assert.equal(parsed.type, type);
       return { type, data: parsed };
     });
+}
+
+async function openSaturatedBodyReads(
+  server: http.Server,
+  port: number,
+  targetPath: string,
+  count: number,
+): Promise<http.ClientRequest[]> {
+  let received = 0;
+  const onRequest = (req: http.IncomingMessage) => {
+    if (req.url !== targetPath) {
+      return;
+    }
+    req.once('data', () => {
+      received += 1;
+    });
+  };
+  server.on('request', onRequest);
+  const openRequests: http.ClientRequest[] = [];
+  try {
+    const opened: Promise<void>[] = [];
+    for (let index = 0; index < count; index += 1) {
+      opened.push(
+        new Promise<void>((resolve) => {
+          const req = http.request({
+            hostname: '127.0.0.1',
+            port,
+            method: 'POST',
+            path: targetPath,
+            headers: {
+              host: '127.0.0.1:' + port,
+              authorization: 'Bearer local-secret',
+              'content-type': 'application/json',
+              'transfer-encoding': 'chunked',
+            },
+          });
+          req.on('error', () => undefined);
+          req.write('{', () => resolve());
+          openRequests.push(req);
+        }),
+      );
+    }
+    await Promise.all(opened);
+    await eventually(() => received >= count);
+    return openRequests;
+  } catch (error) {
+    for (const req of openRequests) {
+      req.destroy();
+    }
+    throw error;
+  } finally {
+    server.off('request', onRequest);
+  }
 }
 
 async function eventually(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {

@@ -3091,12 +3091,22 @@ function parseTypedEvents(value: string): Array<{ type: string; data: any }> {
     });
 }
 
-async function eventually(predicate: () => boolean): Promise<void> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+async function eventually(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (let attempt = 0; attempt < 20; attempt += 1) {
     if (predicate()) {
       return;
     }
     await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return;
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+  if (predicate()) {
+    return;
   }
   assert.fail('Condition was not met before the test deadline');
 }

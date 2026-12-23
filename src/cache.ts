@@ -19,7 +19,7 @@ async function writeAll(handle: FileHandle, text: string): Promise<void> {
   while (offset < buf.length) {
     const { bytesWritten } = await handle.write(buf, offset, buf.length - offset);
     if (bytesWritten <= 0) {
-      throw new Error('Short write while compacting cache');
+      throw new Error('Short write while writing cache');
     }
     offset += bytesWritten;
   }
@@ -46,7 +46,13 @@ export class TranslationCache {
     this.nextCompactAt = this.maxEntries * 2;
   }
 
-  async initialize(): Promise<void> {
+  initialize(): Promise<void> {
+    const operation = this.writeChain.catch(() => undefined).then(() => this.initializeInternal());
+    this.writeChain = operation.catch(() => undefined);
+    return operation;
+  }
+
+  private async initializeInternal(): Promise<void> {
     this.values.clear();
     this.diskEntries = 0;
     this.needsLeadingNewline = false;
@@ -97,15 +103,9 @@ export class TranslationCache {
     };
 
     try {
-      const info = await handle.stat();
-      if (info.size > 0) {
-        const lastByte = Buffer.allocUnsafe(1);
-        const { bytesRead } = await handle.read(lastByte, 0, 1, info.size - 1);
-        this.needsLeadingNewline = bytesRead === 1 && lastByte[0] !== 0x0a;
-      }
-
       const chunk = Buffer.allocUnsafe(READ_CHUNK_BYTES);
       let position = 0;
+      let lastByte = -1;
       let lineChunks: Buffer[] = [];
       let lineBytes = 0;
       let skippingOverlongLine = false;
@@ -128,6 +128,7 @@ export class TranslationCache {
         if (bytesRead === 0) {
           break;
         }
+        lastByte = chunk[bytesRead - 1] ?? -1;
         position += bytesRead;
         let start = 0;
         while (start < bytesRead) {
@@ -163,6 +164,7 @@ export class TranslationCache {
             : Buffer.concat(lineChunks, lineBytes);
         processLine(remaining);
       }
+      this.needsLeadingNewline = lastByte >= 0 && lastByte !== 0x0a;
     } finally {
       await handle.close();
     }

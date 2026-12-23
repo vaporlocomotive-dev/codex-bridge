@@ -82,6 +82,13 @@ class ModelNotFoundError extends Error {
   }
 }
 
+class SseBackpressureError extends Error {
+  constructor(message = 'SSE client is too slow') {
+    super(message);
+    this.name = 'SseBackpressureError';
+  }
+}
+
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const LOOPBACK_HOST_PATTERN = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?$/i;
 const MAX_TRANSLATE_BODY_LIMIT_BYTES = 1_048_576;
@@ -1231,7 +1238,12 @@ async function streamChatCompletion(
     if (!response.headersSent) {
       throw error;
     }
-    if (!response.destroyed && !response.writableEnded && !abortController.signal.aborted) {
+    if (
+      !response.destroyed &&
+      !response.writableEnded &&
+      !abortController.signal.aborted &&
+      !(error instanceof SseBackpressureError)
+    ) {
       try {
         writeSseFrameBestEffort(
           response,
@@ -1434,7 +1446,12 @@ async function streamResponse(
     if (!response.headersSent) {
       throw error;
     }
-    if (!response.destroyed && !response.writableEnded && !abortController.signal.aborted) {
+    if (
+      !response.destroyed &&
+      !response.writableEnded &&
+      !abortController.signal.aborted &&
+      !(error instanceof SseBackpressureError)
+    ) {
       try {
         const message = sanitizePublicErrorMessage(error, extraSecrets);
         const code = streamErrorCode(error, message);
@@ -1672,7 +1689,7 @@ function writeSseFrame(
   if (!response.destroyed && !response.writableEnded) {
     const drained = response.write(frame);
     if (!drained && response.writableLength > maxBufferedBytes) {
-      throw new Error('SSE client is too slow');
+      throw new SseBackpressureError();
     }
   }
 }
@@ -1733,7 +1750,7 @@ function waitForDrain(
     };
     const timer = setTimeout(() => {
       cleanup();
-      reject(new Error('SSE client is too slow'));
+      reject(new SseBackpressureError());
     }, timeoutMs);
     response.once('drain', onDrain);
     response.once('close', onClose);

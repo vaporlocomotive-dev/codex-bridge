@@ -1524,6 +1524,14 @@ test('enforces remote fetch concurrency cap and aborts queued callers immediatel
   let active = 0;
   let maxActive = 0;
   const gates: Array<() => void> = [];
+  const gateWaiters: Array<() => void> = [];
+  const waitForGateCount = async (target: number): Promise<void> => {
+    while (gates.length < target) {
+      await new Promise<void>((resolve) => {
+        gateWaiters.push(resolve);
+      });
+    }
+  };
 
   const resolver = new SafeImageInputResolver(
     { timeoutMs: 2_000, maxConcurrentRemoteFetches: 2 },
@@ -1534,6 +1542,9 @@ test('enforces remote fetch concurrency cap and aborts queued callers immediatel
         maxActive = Math.max(maxActive, active);
         await new Promise<void>((resolve) => {
           gates.push(resolve);
+          while (gateWaiters.length > 0) {
+            gateWaiters.shift()?.();
+          }
         });
         active -= 1;
         return imageResponse(body);
@@ -1551,7 +1562,7 @@ test('enforces remote fetch concurrency cap and aborts queued callers immediatel
   });
 
   // Wait until both permits are actively in-flight inside request().
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await waitForGateCount(2);
   assert.equal(active, 2);
   assert.equal(maxActive, 2);
 
@@ -1583,7 +1594,7 @@ test('enforces remote fetch concurrency cap and aborts queued callers immediatel
   gates.shift()?.();
   gates.shift()?.();
   await Promise.all([first, second]);
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await waitForGateCount(1);
   gates.shift()?.();
   const fourthResult = await fourth;
 

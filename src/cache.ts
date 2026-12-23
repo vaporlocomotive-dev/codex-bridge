@@ -1,9 +1,17 @@
-import { createReadStream } from 'node:fs';
-import { appendFile, mkdir, open, rename, rm, type FileHandle } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
+import { mkdir, open, rename, rm, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
-import readline from 'node:readline';
 
 const COMPACT_FLUSH_THRESHOLD_CHARS = 65_536;
+const READ_CHUNK_BYTES = 65_536;
+const MAX_CACHE_LINE_BYTES = 8 * 1024 * 1024;
+const NOFOLLOW_FLAG = fsConstants.O_NOFOLLOW ?? 0;
+const OPEN_READ_FLAGS = fsConstants.O_RDONLY | NOFOLLOW_FLAG;
+const OPEN_APPEND_FLAGS =
+  fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | NOFOLLOW_FLAG;
+const OPEN_TEMP_WRITE_FLAGS =
+  fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NOFOLLOW_FLAG;
 
 async function writeAll(handle: FileHandle, text: string): Promise<void> {
   const buf = Buffer.from(text, 'utf8');
@@ -49,13 +57,44 @@ export class TranslationCache {
     await mkdir(path.dirname(this.filePath), { recursive: true });
     let handle: FileHandle | undefined;
     try {
-      handle = await open(this.filePath, 'r');
+      handle = await open(this.filePath, OPEN_READ_FLAGS);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         throw error;
       }
       return;
     }
+
+    const processLine = (raw: Buffer): void => {
+      const end = raw.length > 0 && raw[raw.length - 1] === 0x0d ? raw.length - 1 : raw.length;
+      if (end === 0) {
+        return;
+      }
+      const line = raw.subarray(0, end).toString('utf8');
+      if (!line.trim()) {
+        return;
+      }
+      try {
+        const parsed = JSON.parse(line) as unknown;
+        if (
+          parsed &&
+          typeof parsed === 'object' &&
+          !Array.isArray(parsed) &&
+          Object.hasOwn(parsed, 'key') &&
+          Object.hasOwn(parsed, 'value')
+        ) {
+          const record = parsed as Partial<CacheRecord>;
+          if (typeof record.key === 'string' && typeof record.value === 'string') {
+            this.values.delete(record.key);
+            this.values.set(record.key, record.value);
+            this.trim();
+            this.diskEntries += 1;
+          }
+        }
+      } catch {
+        // Ignore a truncated final line after an interrupted append.
+      }
+    };
 
     try {
       const info = await handle.stat();
@@ -64,32 +103,68 @@ export class TranslationCache {
         const { bytesRead } = await handle.read(lastByte, 0, 1, info.size - 1);
         this.needsLeadingNewline = bytesRead === 1 && lastByte[0] !== 0x0a;
       }
-    } finally {
-      await handle.close();
-    }
 
-    const stream = createReadStream(this.filePath, { encoding: 'utf8' });
-    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-    try {
-      for await (const line of rl) {
-        if (!line.trim()) {
-          continue;
+      const chunk = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+      let position = 0;
+      let lineChunks: Buffer[] = [];
+      let lineBytes = 0;
+      let skippingOverlongLine = false;
+      const appendSegment = (segment: Buffer): void => {
+        if (skippingOverlongLine || segment.length === 0) {
+          return;
         }
-        try {
-          const record = JSON.parse(line) as CacheRecord;
-          if (typeof record.key === 'string' && typeof record.value === 'string') {
-            this.values.delete(record.key);
-            this.values.set(record.key, record.value);
-            this.trim();
-            this.diskEntries += 1;
+        if (lineBytes + segment.length > MAX_CACHE_LINE_BYTES) {
+          lineChunks = [];
+          lineBytes = 0;
+          skippingOverlongLine = true;
+          return;
+        }
+        lineChunks.push(Buffer.from(segment));
+        lineBytes += segment.length;
+      };
+
+      while (true) {
+        const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
+        if (bytesRead === 0) {
+          break;
+        }
+        position += bytesRead;
+        let start = 0;
+        while (start < bytesRead) {
+          const newlineIndex = chunk.indexOf(0x0a, start);
+          if (newlineIndex < 0 || newlineIndex >= bytesRead) {
+            appendSegment(chunk.subarray(start, bytesRead));
+            break;
           }
-        } catch {
-          // Ignore a truncated final line after an interrupted append.
+          const segment = chunk.subarray(start, newlineIndex);
+          if (skippingOverlongLine) {
+            skippingOverlongLine = false;
+          } else if (lineBytes === 0) {
+            if (segment.length <= MAX_CACHE_LINE_BYTES) {
+              processLine(segment);
+            }
+          } else if (lineBytes + segment.length <= MAX_CACHE_LINE_BYTES) {
+            lineChunks.push(segment);
+            processLine(Buffer.concat(lineChunks, lineBytes + segment.length));
+            lineChunks = [];
+            lineBytes = 0;
+          } else {
+            lineChunks = [];
+            lineBytes = 0;
+          }
+          start = newlineIndex + 1;
         }
       }
+
+      if (!skippingOverlongLine && lineBytes > 0) {
+        const remaining =
+          lineChunks.length === 1 && lineChunks[0]
+            ? lineChunks[0]
+            : Buffer.concat(lineChunks, lineBytes);
+        processLine(remaining);
+      }
     } finally {
-      rl.close();
-      stream.destroy();
+      await handle.close();
     }
     this.trim();
   }
@@ -114,14 +189,17 @@ export class TranslationCache {
     const record: CacheRecord = { key, value, createdAt: new Date().toISOString() };
     const operation = this.writeChain.catch(() => undefined).then(async () => {
       const prefix = this.needsLeadingNewline ? '\n' : '';
+      let handle: FileHandle | undefined;
       try {
-        await appendFile(this.filePath, prefix + JSON.stringify(record) + '\n', {
-          encoding: 'utf8',
-          mode: 0o600,
-        });
+        handle = await open(this.filePath, OPEN_APPEND_FLAGS, 0o600);
+        await writeAll(handle, prefix + JSON.stringify(record) + '\n');
       } catch (error) {
         this.needsLeadingNewline = true;
         throw error;
+      } finally {
+        if (handle) {
+          await handle.close().catch(() => undefined);
+        }
       }
       this.needsLeadingNewline = false;
       this.values.delete(key);
@@ -159,11 +237,13 @@ export class TranslationCache {
   }
 
   private async compact(values: ReadonlyMap<string, string>): Promise<boolean> {
-    const tempPath = this.filePath + '.tmp';
+    const tempPath = this.filePath + '.' + randomBytes(8).toString('hex') + '.tmp';
     const now = new Date().toISOString();
     let handle: FileHandle | undefined;
+    let createdTemp = false;
     try {
-      handle = await open(tempPath, 'w', 0o600);
+      handle = await open(tempPath, OPEN_TEMP_WRITE_FLAGS, 0o600);
+      createdTemp = true;
       const entries = Array.from(values.entries());
       let chunk = '';
       for (const [key, value] of entries) {
@@ -184,7 +264,9 @@ export class TranslationCache {
       if (handle) {
         await handle.close().catch(() => undefined);
       }
-      await rm(tempPath, { force: true }).catch(() => undefined);
+      if (createdTemp) {
+        await rm(tempPath, { force: true }).catch(() => undefined);
+      }
       return false;
     }
   }

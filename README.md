@@ -341,10 +341,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-request.p
 | `CODEX_BRIDGE_PORT` | `8765` | HTTP 포트 |
 | `CODEX_BRIDGE_MODEL` | 계정 기본값 | 기본 GPT-5.6 모델 |
 | `CODEX_BRIDGE_REASONING_EFFORT` | `low` | 기본 추론 강도; 요청별 값이 우선 |
-| `CODEX_BRIDGE_MAX_CONCURRENCY` | `4` | 일반 생성 동시 실행 수 |
-| `CODEX_BRIDGE_TIMEOUT_MS` | `90000` | 요청 제한 시간 |
+| `CODEX_BRIDGE_MAX_CONCURRENCY` | `4` | Chat/Responses 생성 풀과 `/translate` 배치 풀 각각의 동시 실행 상한(바디 읽기 풀도 각 `max(4, 2x)`로 분리) |
+| `CODEX_BRIDGE_TIMEOUT_MS` | `90000` | 요청 제한 시간(본문 읽기 최대 30초, 원격 이미지 fetch 최대 15초) |
 | `CODEX_BRIDGE_BODY_LIMIT` | `12582912` (12 MiB) | Chat/Responses 요청 본문 byte 상한(최대 16 MiB); `/translate`·`/v1/translate`는 1 MiB 상한 고정 |
-| `CODEX_BRIDGE_MAX_TEXT_CHARS` | `12000` | 입력 문자 제한 |
+| `CODEX_BRIDGE_MAX_TEXT_CHARS` | `12000` | `/translate` 필드별 문자 제한(Chat/Responses 입력 2배, 출력 4배 상한) |
 | `CODEX_BRIDGE_TOKEN` | 자동 생성 | 고정 로컬 bearer token |
 | `CODEX_BRIDGE_NO_AUTH` | `false` | 로컬 token 검사 비활성화 |
 | `CODEX_BRIDGE_PERSIST_CACHE` | `true` | `/translate` cache 지속 여부 |

@@ -197,4 +197,20 @@ test('strips ANSI and control characters before secret and path redaction and co
     sanitizePublicErrorMessage(new Error('WSL /mnt/c/Users/alice/secret.txt failed')),
     'WSL [path] failed',
   );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed FILE:///Users/alice/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://LOCALHOST/Users/alice/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Cannot read file:////corp-fs/private/data.txt')),
+    'Cannot read [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Cannot read file:////tmp/secret.txt')),
+    'Cannot read [path]',
+  );
 });

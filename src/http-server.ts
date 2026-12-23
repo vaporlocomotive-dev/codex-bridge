@@ -95,6 +95,7 @@ const MAX_TRANSLATE_BODY_LIMIT_BYTES = 1_048_576;
 const SCHEMA_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_JSON_SCHEMA_BYTES = 65_536;
 const MAX_JSON_SCHEMA_DEPTH = 16;
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 export function createHttpServer(
   config: AppConfig,
@@ -147,7 +148,8 @@ export function createHttpServer(
   }
 
   async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    if (!isAllowedLoopbackHost(request.headers.host)) {
+    const hostHeaders = getHeaderValues(request, 'host');
+    if (hostHeaders.length !== 1 || !isAllowedLoopbackHost(hostHeaders[0])) {
       const extraHeaders: Record<string, string> = {};
       if (!request.complete) {
         scheduleConnectionTeardown(request, response, extraHeaders, false);
@@ -243,7 +245,11 @@ export function createHttpServer(
       return;
     }
 
-    if (!tokenMatches(localToken, request.headers.authorization)) {
+    const authHeaders = getHeaderValues(request, 'authorization');
+    if (
+      (localToken !== null && authHeaders.length > 1) ||
+      !tokenMatches(localToken, authHeaders[0])
+    ) {
       const extraHeaders: Record<string, string> = { 'WWW-Authenticate': 'Bearer' };
       if (!request.complete) {
         scheduleConnectionTeardown(request, response, extraHeaders, false);
@@ -452,15 +458,64 @@ export async function shutdownServer(
   }
 }
 
+function getHeaderValues(request: IncomingMessage, name: string): string[] {
+  if (Array.isArray(request.rawHeaders)) {
+    const target = name.toLowerCase();
+    const values: string[] = [];
+    for (let index = 0; index + 1 < request.rawHeaders.length; index += 2) {
+      if (request.rawHeaders[index]?.toLowerCase() === target) {
+        const value = request.rawHeaders[index + 1];
+        if (value !== undefined) {
+          values.push(value);
+        }
+      }
+    }
+    return values;
+  }
+  const fallback = request.headers[name.toLowerCase()];
+  if (fallback === undefined) {
+    return [];
+  }
+  return Array.isArray(fallback) ? fallback : [fallback];
+}
+
 function validateJsonContentType(request: IncomingMessage): void {
-  const header = request.headers['content-type'];
-  if (header === undefined) {
+  const headers = getHeaderValues(request, 'content-type');
+  if (headers.length === 0) {
     return;
   }
-  const raw = Array.isArray(header) ? header[0] : header;
-  const mediaType = raw?.split(';', 1)[0]?.trim().toLowerCase();
+  if (headers.length > 1) {
+    throw new UnsupportedMediaTypeError();
+  }
+  const parts = (headers[0] ?? '').split(';');
+  const mediaType = parts[0]?.trim().toLowerCase();
   if (mediaType !== 'application/json') {
     throw new UnsupportedMediaTypeError();
+  }
+  let sawCharset = false;
+  for (let index = 1; index < parts.length; index += 1) {
+    const param = parts[index]?.trim();
+    if (!param) {
+      continue;
+    }
+    const equalsIndex = param.indexOf('=');
+    if (equalsIndex < 0) {
+      continue;
+    }
+    if (param.slice(0, equalsIndex).trim().toLowerCase() !== 'charset') {
+      continue;
+    }
+    if (sawCharset) {
+      throw new UnsupportedMediaTypeError('Content-Type charset parameter must not be duplicated');
+    }
+    sawCharset = true;
+    let value = param.slice(equalsIndex + 1).trim();
+    if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
+      value = value.slice(1, -1).trim();
+    }
+    if (value.toLowerCase() !== 'utf-8') {
+      throw new UnsupportedMediaTypeError('Content-Type charset must be utf-8');
+    }
   }
 }
 
@@ -481,9 +536,13 @@ async function readJson<T>(
   limit: number,
   timeoutMs: number,
 ): Promise<T> {
-  const rawContentLength = request.headers['content-length'];
+  const contentLengthHeaders = getHeaderValues(request, 'content-length');
+  if (contentLengthHeaders.length > 1) {
+    throw new InputError('Content-Length header is invalid');
+  }
+  const rawContentLength = contentLengthHeaders[0];
   if (rawContentLength !== undefined) {
-    const trimmedLength = String(rawContentLength).trim();
+    const trimmedLength = rawContentLength.trim();
     if (!/^[0-9]+$/.test(trimmedLength)) {
       throw new InputError('Content-Length header is invalid');
     }
@@ -565,8 +624,14 @@ async function readJson<T>(
     request.once('close', onClose);
   });
 
+  let decodedBody: string;
   try {
-    return JSON.parse(rawBody.toString('utf8')) as T;
+    decodedBody = UTF8_DECODER.decode(rawBody);
+  } catch {
+    throw new InputError('Request body must be valid UTF-8');
+  }
+  try {
+    return JSON.parse(decodedBody) as T;
   } catch {
     throw new InputError('Request body must be valid JSON');
   }

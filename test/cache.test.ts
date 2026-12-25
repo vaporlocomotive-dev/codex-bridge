@@ -515,3 +515,35 @@ test('serializes concurrent initialize() and set() without ENOENT or lost writes
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('rejects symlink cache file on initialize() and set() without touching target', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-bridge-cache-symlink-'));
+  try {
+    const targetFile = path.join(directory, 'target.txt');
+    const symlinkCache = path.join(directory, 'linked.jsonl');
+    await writeFile(targetFile, 'sensitive-target', 'utf8');
+    try {
+      await symlink(targetFile, symlinkCache);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES')) {
+        t.skip('Windows denied symlink creation without elevated/developer privileges');
+        return;
+      }
+      throw error;
+    }
+
+    const linked = new TranslationCache(symlinkCache, 2, true);
+    await assert.rejects(
+      () => linked.initialize(),
+      (error: unknown) => (error as NodeJS.ErrnoException).code === 'ELOOP',
+    );
+    await assert.rejects(
+      () => linked.set('k', 'v'),
+      (error: unknown) => (error as NodeJS.ErrnoException).code === 'ELOOP',
+    );
+    assert.equal(await readFile(targetFile, 'utf8'), 'sensitive-target');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

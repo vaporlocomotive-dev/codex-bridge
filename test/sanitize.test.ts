@@ -214,3 +214,59 @@ test('strips ANSI and control characters before secret and path redaction and co
     'Cannot read [path]',
   );
 });
+
+test('redacts multi-slash and localhost:port file URIs, strips C1 controls, and stays linear', () => {
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file:////localhost/Users/alice/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://///localhost/Users/alice/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://///server/share/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://localhost:80/Users/alice/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(
+      new Error('Failed file:////LOCALHOST:8080/Users/John Doe/secret.txt because policy'),
+    ),
+    'Failed [path] because policy',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file:////server:445/share/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://///Users/alice/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    redactSensitiveText('token=tok_ab\u009bcdef \u0080\u009d\u009fend', ['tok_abcdef']),
+    'token=[REDACTED] end',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('\u009b31msecret\u009b0m file:////localhost/Users/alice/a.txt')),
+    '31msecret0m [path]',
+  );
+
+  const hostileInputs = [
+    'file:' + '/'.repeat(50_000) + 'x',
+    'file:' + '/'.repeat(50_000) + 'localhost ',
+    'file:////a/' + 'b '.repeat(25_000) + ':',
+    'file:////' + 'a'.repeat(50_000) + '/x',
+    'file://///Users/' + 'a b '.repeat(25_000),
+  ];
+  for (const hostile of hostileInputs) {
+    const startedAt = performance.now();
+    const result = sanitizePublicErrorMessage(new Error(hostile));
+    const elapsedMs = performance.now() - startedAt;
+    assert.ok(result.length > 0);
+    assert.ok(elapsedMs < 500, 'Expected linear-time file URI sanitization, took ' + elapsedMs + 'ms');
+  }
+});

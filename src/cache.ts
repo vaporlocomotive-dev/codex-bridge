@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { mkdir, open, rename, rm, type FileHandle } from 'node:fs/promises';
+import { lstat, mkdir, open, rename, rm, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 
 const COMPACT_FLUSH_THRESHOLD_CHARS = 65_536;
@@ -12,6 +12,28 @@ const OPEN_APPEND_FLAGS =
   fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | NOFOLLOW_FLAG;
 const OPEN_TEMP_WRITE_FLAGS =
   fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NOFOLLOW_FLAG;
+
+// On Windows, fsConstants.O_NOFOLLOW is undefined (0), so POSIX O_NOFOLLOW is a no-op
+// and mode 0o600 does not restrict NTFS ACLs (files inherit parent directory permissions).
+// This best-effort lstat rejects existing symlinks/reparse points before open(), though
+// check-then-open is not atomic on Windows without Win32 FILE_FLAG_OPEN_REPARSE_POINT.
+async function assertNotSymlinkWhenNoFollowUnavailable(filePath: string): Promise<boolean> {
+  if (NOFOLLOW_FLAG !== 0) {
+    return true;
+  }
+  try {
+    const info = await lstat(filePath);
+    if (info.isSymbolicLink()) {
+      throw Object.assign(new Error('Refusing to follow cache symlink'), { code: 'ELOOP' });
+    }
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return false;
+    }
+    throw error;
+  }
+}
 
 async function writeAll(handle: FileHandle, text: string): Promise<void> {
   const buf = Buffer.from(text, 'utf8');
@@ -61,6 +83,9 @@ export class TranslationCache {
       return;
     }
     await mkdir(path.dirname(this.filePath), { recursive: true });
+    if (!(await assertNotSymlinkWhenNoFollowUnavailable(this.filePath))) {
+      return;
+    }
     let handle: FileHandle | undefined;
     try {
       handle = await open(this.filePath, OPEN_READ_FLAGS);
@@ -193,6 +218,7 @@ export class TranslationCache {
       const prefix = this.needsLeadingNewline ? '\n' : '';
       let handle: FileHandle | undefined;
       try {
+        await assertNotSymlinkWhenNoFollowUnavailable(this.filePath);
         handle = await open(this.filePath, OPEN_APPEND_FLAGS, 0o600);
         await writeAll(handle, prefix + JSON.stringify(record) + '\n');
       } catch (error) {

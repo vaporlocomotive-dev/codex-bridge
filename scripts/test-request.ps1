@@ -87,7 +87,7 @@ if ($token) {
 }
 
 $baseUri = "http://$($uriHost):$port"
-$modelList = Invoke-RestMethod -Method Get -Uri "$baseUri/v1/models" -Headers $headers
+$modelList = Invoke-RestMethod -Method Get -Uri "$baseUri/v1/models" -Headers $headers -MaximumRedirection 0
 $availableModels = @($modelList.data)
 if ($availableModels.Count -eq 0) {
     throw "No GPT-5.6 model is available for the current Codex account."
@@ -105,7 +105,7 @@ Write-Host "Testing model: $model"
 
 function Invoke-JsonPost([string]$Path, [hashtable]$Payload) {
     $body = $Payload | ConvertTo-Json -Depth 10 -Compress
-    Invoke-RestMethod -Method Post -Uri "$baseUri$Path" -Headers $headers -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($body))
+    Invoke-RestMethod -Method Post -Uri "$baseUri$Path" -Headers $headers -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($body)) -MaximumRedirection 0
 }
 
 Write-Host "Chat Completions:"

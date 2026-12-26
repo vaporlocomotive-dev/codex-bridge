@@ -62,22 +62,33 @@ async function main(): Promise<void> {
     return shuttingDown;
   };
 
-  void client.getStatus().then((status) => {
-    if (shuttingDown) {
-      return;
-    }
-    if (status.ready) {
-      console.log(
-        'Codex ready (auth=' +
-          (status.authMode ?? 'none') +
-          ', plan=' +
-          (status.planType ?? 'unknown') +
-          ')',
+  void client
+    .getStatus()
+    .then((status) => {
+      if (shuttingDown) {
+        return;
+      }
+      if (status.ready) {
+        console.log(
+          'Codex ready (auth=' +
+            (status.authMode ?? 'none') +
+            ', plan=' +
+            (status.planType ?? 'unknown') +
+            ')',
+        );
+      } else {
+        console.error('Codex unavailable: ' + (status.error ?? 'unknown error'));
+      }
+    })
+    .catch((error) => {
+      if (shuttingDown) {
+        return;
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error(
+        'Codex unavailable: ' + redactSensitiveText(msg, loadedToken ? [loadedToken] : []),
       );
-    } else {
-      console.error('Codex unavailable: ' + (status.error ?? 'unknown error'));
-    }
-  });
+    });
 
   process.once('SIGINT', () => {
     void shutdown('SIGINT')

@@ -88,7 +88,7 @@ npm.cmd run dev
 - Add exact SSE event-order tests for streaming changes.
 - Preserve concurrency and queue bounds, cancellation, timeouts, and `thread/unsubscribe` cleanup.
 - Avoid dependencies when the Node.js standard library is sufficient.
-- If translation prompts or semantics change, bump the `translation-v2` cache identity.
+- If translation prompts or semantics change, bump the `translation-v3` cache identity.
 
 ## Security invariants
 

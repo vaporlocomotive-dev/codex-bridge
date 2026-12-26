@@ -549,7 +549,7 @@ function createItem(
 ): TranslationItem {
   const protectedText = protectPlaceholders(text);
   const identity = {
-    kind: 'translation-v2',
+    kind: 'translation-v3',
     text,
     source,
     target,

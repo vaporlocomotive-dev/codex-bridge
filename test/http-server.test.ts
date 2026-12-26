@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -3022,6 +3022,160 @@ function rawHttpRequest(
     req.end(options.body);
   });
 }
+
+test('rejects invalid UTF-8 JSON bodies, non-UTF-8 charsets, and duplicate singleton headers', async (context) => {
+  let runnerCalls = 0;
+  const { base, port, runner } = await startFixture(context);
+  const origStructured = runner.runStructured.bind(runner);
+  const origText = runner.runText.bind(runner);
+  runner.runStructured = async (...args) => {
+    runnerCalls += 1;
+    return origStructured(...args);
+  };
+  runner.runText = async (...args) => {
+    runnerCalls += 1;
+    return origText(...args);
+  };
+
+  // Invalid UTF-8 bytes must be rejected rather than silently replaced with U+FFFD.
+  const invalidPayloads: Array<{ path: string; body: Buffer }> = [
+    {
+      path: '/translate',
+      body: Buffer.concat([
+        Buffer.from('{"text":"', 'utf8'),
+        Buffer.from([0x80, 0xff, 0xfe]),
+        Buffer.from('","source":"en","target":"ko"}', 'utf8'),
+      ]),
+    },
+    {
+      path: '/v1/chat/completions',
+      body: Buffer.concat([
+        Buffer.from('{"messages":[{"role":"user","content":"hi ', 'utf8'),
+        Buffer.from([0xc3, 0x28]),
+        Buffer.from('"}]}', 'utf8'),
+      ]),
+    },
+    {
+      path: '/v1/responses',
+      body: Buffer.concat([
+        Buffer.from('{"input":"caf', 'utf8'),
+        Buffer.from([0xe9]),
+        Buffer.from('"}', 'utf8'),
+      ]),
+    },
+  ];
+  for (const entry of invalidPayloads) {
+    const res = await rawHttpRequest(port, {
+      method: 'POST',
+      path: entry.path,
+      headers: {
+        authorization: 'Bearer local-secret',
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': String(entry.body.length),
+      },
+      chunks: [entry.body],
+    });
+    assert.equal(res.status, 400, entry.path);
+    const parsed = JSON.parse(res.body) as { error: { code: string; message: string } };
+    assert.equal(parsed.error.code, 'invalid_request_error', entry.path);
+    assert.match(parsed.error.message, /utf-8/i, entry.path);
+  }
+  assert.equal(runnerCalls, 0);
+
+  // UTF-8 BOM remains rejected as invalid JSON per RFC 8259.
+  const bomRes = await rawHttpRequest(port, {
+    method: 'POST',
+    path: '/translate',
+    headers: {
+      authorization: 'Bearer local-secret',
+      'content-type': 'application/json',
+    },
+    chunks: [Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('{"text":"hi"}', 'utf8')])],
+  });
+  assert.equal(bomRes.status, 400);
+  assert.equal(runnerCalls, 0);
+
+  // Non-UTF-8, empty, and duplicate Content-Type charset parameters -> 415.
+  for (const contentType of [
+    'application/json; charset=iso-8859-1',
+    'application/json; charset=utf-16be',
+    'application/json; charset=',
+    'application/json; charset=utf-8; charset=iso-8859-1',
+  ]) {
+    const res = await rawHttpRequest(port, {
+      method: 'POST',
+      path: '/translate',
+      headers: {
+        authorization: 'Bearer local-secret',
+        'content-type': contentType,
+      },
+      body: '{"text":"hi"}',
+    });
+    assert.equal(res.status, 415, contentType);
+    const parsed = JSON.parse(res.body) as { error: { code: string } };
+    assert.equal(parsed.error.code, 'unsupported_media_type', contentType);
+  }
+
+  // Valid uppercase and quoted UTF-8 charset parameters still succeed.
+  for (const contentType of [
+    'APPLICATION/JSON; CHARSET=UTF-8',
+    'application/json; charset="utf-8"',
+  ]) {
+    const res = await authorizedFetch(base + '/translate', {
+      method: 'POST',
+      headers: { 'content-type': contentType },
+      body: JSON.stringify({ text: 'hi' }),
+    });
+    assert.equal(res.status, 200, contentType);
+  }
+
+  // Raw duplicate singleton headers must not be accepted via first-header-wins parsing.
+  const sendRaw = (raw: string): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const socket = net.connect(port, '127.0.0.1', () => {
+        socket.write(raw);
+      });
+      const chunks: Buffer[] = [];
+      socket.on('data', (chunk: Buffer) => chunks.push(chunk));
+      socket.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      socket.on('error', (error) => {
+        if (chunks.length > 0) {
+          resolve(Buffer.concat(chunks).toString('utf8'));
+        } else {
+          reject(error);
+        }
+      });
+    });
+
+  const dupHost = await sendRaw(
+    `GET /health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nHost: evil.example\r\nConnection: close\r\n\r\n`,
+  );
+  assert.match(dupHost, /^HTTP\/1\.1 403 /);
+  assert.match(dupHost, /"code":"forbidden_host"/);
+
+  const dupAuth = await sendRaw(
+    `GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer local-secret\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n`,
+  );
+  assert.match(dupAuth, /^HTTP\/1\.1 401 /);
+  assert.match(dupAuth, /"code":"invalid_api_key"/);
+
+  const dupContentType = await sendRaw(
+    `POST /translate HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer local-secret\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{"text":"hi"}`,
+  );
+  assert.match(dupContentType, /^HTTP\/1\.1 415 /);
+  assert.match(dupContentType, /"code":"unsupported_media_type"/);
+
+  const dupOrigin = await sendRaw(
+    `GET /health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: http://127.0.0.1:${port}\r\nOrigin: http://localhost:${port}\r\nConnection: close\r\n\r\n`,
+  );
+  assert.match(dupOrigin, /^HTTP\/1\.1 403 /);
+  assert.match(dupOrigin, /"code":"forbidden_origin"/);
+
+  const dupContentLength = await sendRaw(
+    `POST /translate HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer local-secret\r\nContent-Type: application/json\r\nContent-Length: 13\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{"text":"hi"}`,
+  );
+  assert.match(dupContentLength, /^HTTP\/1\.1 400 /);
+});
 
 function authorizedFetch(url: string, init: RequestInit = {}): Promise<Response> {
   return fetch(url, {

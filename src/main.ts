@@ -77,7 +77,10 @@ async function main(): Promise<void> {
             ')',
         );
       } else {
-        console.error('Codex unavailable: ' + (status.error ?? 'unknown error'));
+        console.error(
+          'Codex unavailable: ' +
+            redactSensitiveText(status.error ?? 'unknown error', loadedToken ? [loadedToken] : []),
+        );
       }
     })
     .catch((error) => {

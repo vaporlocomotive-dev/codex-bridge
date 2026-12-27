@@ -247,12 +247,12 @@ test('redacts multi-slash and localhost:port file URIs, strips C1 controls, and 
     'Failed [path]',
   );
   assert.equal(
-    redactSensitiveText('token=tok_ab\u009bcdef \u0080\u009d\u009fend', ['tok_abcdef']),
+    redactSensitiveText('token=tok_ab\u009b0mcdef \u0080\u009d\u009fend', ['tok_abcdef']),
     'token=[REDACTED] end',
   );
   assert.equal(
     sanitizePublicErrorMessage(new Error('\u009b31msecret\u009b0m file:////localhost/Users/alice/a.txt')),
-    '31msecret0m [path]',
+    'secret [path]',
   );
 
   const hostileInputs = [
@@ -268,5 +268,125 @@ test('redacts multi-slash and localhost:port file URIs, strips C1 controls, and 
     const elapsedMs = performance.now() - startedAt;
     assert.ok(result.length > 0);
     assert.ok(elapsedMs < 500, 'Expected linear-time file URI sanitization, took ' + elapsedMs + 'ms');
+  }
+});
+
+test('strips 8-bit C1 CSI/OSC escape sequences without breaking secret or path redaction anchors', () => {
+  const jwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456';
+  assert.equal(
+    redactSensitiveText('\u009B31mBearer secret-token-123\u009B0m'),
+    'Bearer [REDACTED]',
+  );
+  assert.equal(redactSensitiveText('\u009B31m' + jwt), '[REDACTED]');
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('\u009B31m/Users/alice/secret.txt')),
+    '[path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('\u009B31mfile://localhost/Users/alice/secret.txt')),
+    '[path]',
+  );
+  assert.equal(
+    redactSensitiveText('\u009D0;title\u0007Bearer secret-bel'),
+    'Bearer [REDACTED]',
+  );
+  assert.equal(
+    redactSensitiveText('\u009D0;title\x1B\\Bearer secret-esc-st'),
+    'Bearer [REDACTED]',
+  );
+  assert.equal(
+    redactSensitiveText('\u009D0;title\u009CBearer secret-c1-st'),
+    'Bearer [REDACTED]',
+  );
+  assert.equal(
+    redactSensitiveText('\x1B]0;title\u009CBearer secret-7bit-c1-st'),
+    'Bearer [REDACTED]',
+  );
+  assert.equal(
+    redactSensitiveText('\u009D0;Bearer leaked-in-osc\u0007ok'),
+    'ok',
+  );
+  // Bare leftover C1 controls (without a valid CSI/OSC terminator) are still stripped.
+  assert.equal(redactSensitiveText('\u0080\u009B\u009D\u009Fclean'), 'clean');
+
+  const hostileC1 = [
+    '\u009D'.repeat(50_000),
+    '\u009B' + '0'.repeat(50_000) + ' '.repeat(50_000),
+    '\u009D0;'.repeat(25_000),
+  ];
+  for (const hostile of hostileC1) {
+    const startedAt = performance.now();
+    const result = redactSensitiveText(hostile);
+    const elapsedMs = performance.now() - startedAt;
+    assert.equal(typeof result, 'string');
+    assert.ok(elapsedMs < 500, 'Expected linear-time C1 stripping, took ' + elapsedMs + 'ms');
+  }
+});
+
+test('redacts bracketed IPv6 and userinfo file URIs linearly', () => {
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://[::1]/Users/alice/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file:////[::1]:8080/share/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://[fe80::1]/Users/alice/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://[fe80::1%25eth0]:8080/share/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://user:pass@localhost/Users/alice/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://user:pass@localhost/share/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://user:pass@[::1]:8080/share/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://user:pass@fileserver/share/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed [file://[::1]/Users/alice/secret.txt]')),
+    'Failed [[path]]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file:////[::1]/share/file.txt because policy')),
+    'Failed [path] because policy',
+  );
+
+  // Redacts startup-style status.error messages with the loaded bearer token.
+  const token = 'bridge-local-token-xyz';
+  assert.equal(
+    redactSensitiveText('\u009B31mCodex auth error: Bearer secret-1 token=' + token, [token]),
+    'Codex auth error: Bearer [REDACTED] token=[REDACTED]',
+  );
+
+  const hostileInputs = [
+    'file://[' + 'a'.repeat(50_000),
+    'file://' + 'a'.repeat(50_000) + '@' + 'b'.repeat(50_000),
+    'file://' + 'a@'.repeat(25_000) + ' ',
+    'file://' + 'a'.repeat(50_000) + ':' + '1'.repeat(50_000),
+    'file:////' + '/'.repeat(50_000) + '[::1]',
+  ];
+  for (const hostile of hostileInputs) {
+    const startedAt = performance.now();
+    const result = sanitizePublicErrorMessage(new Error(hostile));
+    const elapsedMs = performance.now() - startedAt;
+    assert.ok(result.length > 0);
+    assert.ok(
+      elapsedMs < 500,
+      'Expected linear-time IPv6/userinfo file URI sanitization, took ' + elapsedMs + 'ms',
+    );
   }
 });

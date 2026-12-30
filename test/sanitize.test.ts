@@ -357,6 +357,34 @@ test('redacts bracketed IPv6 and userinfo file URIs linearly', () => {
     'Failed [path]',
   );
   assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://@server/share/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://@localhost/Users/alice/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://@[::1]/Users/alice/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(
+      new Error('Failed file://alice@example.com:pass@fileserver/share/secret.txt'),
+    ),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(
+      new Error('Failed file://alice@example.com:pass@[::1]:8080/Users/alice/secret.txt'),
+    ),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://localhost/non-sensitive/path')),
+    'Failed file://localhost/non-sensitive/path',
+  );
+  assert.equal(
     sanitizePublicErrorMessage(new Error('Failed [file://[::1]/Users/alice/secret.txt]')),
     'Failed [[path]]',
   );
@@ -376,6 +404,10 @@ test('redacts bracketed IPv6 and userinfo file URIs linearly', () => {
     'file://[' + 'a'.repeat(50_000),
     'file://' + 'a'.repeat(50_000) + '@' + 'b'.repeat(50_000),
     'file://' + 'a@'.repeat(25_000) + ' ',
+    'file://' + '@'.repeat(50_000) + 'a:1',
+    'file://' + 'a:1@'.repeat(25_000),
+    'file://' + ('@' + 'a'.repeat(500)).repeat(200) + ' ',
+    'file:' + '/'.repeat(20_000) + '@'.repeat(20_000) + 'localhost/x',
     'file://' + 'a'.repeat(50_000) + ':' + '1'.repeat(50_000),
     'file:////' + '/'.repeat(50_000) + '[::1]',
   ];

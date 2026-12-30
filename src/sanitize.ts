@@ -16,7 +16,8 @@ const OS_ERROR_CODES = new Set([
   'ERR_MODULE_NOT_FOUND',
 ]);
 
-const ANSI_ESCAPE_PATTERN = /\x1B\[[0-?]*[ -/]*[@-~]|\x1B\][^\u0007\x1B]*(?:\u0007|\x1B\\)/g;
+const ANSI_ESCAPE_PATTERN =
+  /(?:\x1B\[|\u009B)[0-?]*[ -/]*[@-~]|(?:\x1B\]|\u009D)[^\u0007\x1B\u009C\u009D]*(?:\u0007|\x1B\\|\u009C)/g;
 const CONTROL_CHARS_EXCEPT_NEWLINE_TAB_PATTERN = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
 const AUTHORIZATION_HEADER_PATTERN = /Authorization:[ \t]*[^\r\n]+/gi;
 const BEARER_TOKEN_PATTERN = /\bBearer[ \t]+[^\s"'`,;)}\]]+/gi;
@@ -31,9 +32,9 @@ const WINDOWS_DRIVE_PATH_PATTERN =
 const UNC_PATH_PATTERN =
   /(^|[^\\])\\\\(?:[^\s\\/"'`,;}\]:](?:[^\s\\/"'`,;}\]:]| [^\s\\/"'`,;}\]:]|\\[^\s\\/"'`,;}\]:])*\\[^\s"'`,;)}\]]*|[^\s\\"'`,;)}\]][^\s"'`,;)}\]]*)/g;
 const FILE_UNC_PATH_PATTERN =
-  /(^|[\s"'`(=:,;\[{])file:\/\/+(?!\/|localhost(?:[:\/]|$))[^\s\\/"'`,;)}\]:]+(?::\d+)?\/(?:[^\s\\/"'`,;)}\]:](?:[^\s\\/"'`,;)}\]:]| [^\s\\/"'`,;)}\]:]|\/[^\s\\/"'`,;)}\]:])*\/[^\s"'`,;)}\]]*|[^\s"'`,;)}\]]+)/gi;
+  /(^|[\s"'`(=:,;\[{])file:\/\/+(?!\/)(?:[^\s\\/"'`,;)}\][{?#]*@(?:\[[^\s\\/"'`,;)}\][{@?#]+\]|[^\s\\/"'`,;)}\]:\[@]+)|(?!localhost(?:[:\/]|$))(?:\[[^\s\\/"'`,;)}\][{@?#]+\]|[^\s\\/"'`,;)}\]:\[@]+))(?::\d+)?\/(?:[^\s\\/"'`,;)}\]:](?:[^\s\\/"'`,;)}\]:]| [^\s\\/"'`,;)}\]:]|\/[^\s\\/"'`,;)}\]:])*\/[^\s"'`,;)}\]]*|[^\s"'`,;)}\]]+)/gi;
 const POSIX_SENSITIVE_PATH_PATTERN =
-  /(^|[\s"'`(=:,;\[{])(?:[Ff][Ii][Ll][Ee]:\/\/+(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt](?::\d+)?)?)?\/(?:Users|home|var|tmp|etc|opt|proc|root|private\/(?:var|tmp)|mnt\/[A-Za-z])\/(?:[^\s\\/"'`,;)}\]:](?:[^\s\\/"'`,;)}\]:]| [^\s\\/"'`,;)}\]:]|\/[^\s\\/"'`,;)}\]:])*\/[^\s"'`,;)}\]]*|[^\s"'`,;)}\]]+)/g;
+  /(^|[\s"'`(=:,;\[{])(?:[Ff][Ii][Ll][Ee]:\/\/+(?:(?:[^\s\\/"'`,;)}\][{?#]*@)?(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|\[[^\s\\/"'`,;)}\][{@?#]+\])(?::\d+)?)?)?\/(?:Users|home|var|tmp|etc|opt|proc|root|private\/(?:var|tmp)|mnt\/[A-Za-z])\/(?:[^\s\\/"'`,;)}\]:](?:[^\s\\/"'`,;)}\]:]| [^\s\\/"'`,;)}\]:]|\/[^\s\\/"'`,;)}\]:])*\/[^\s"'`,;)}\]]*|[^\s"'`,;)}\]]+)/g;
 
 function stripEscapesAndControls(text: string): string {
   return text

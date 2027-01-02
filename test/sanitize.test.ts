@@ -422,3 +422,178 @@ test('redacts bracketed IPv6 and userinfo file URIs linearly', () => {
     );
   }
 });
+
+test('redacts empty ports, RFC 3986 userinfo sub-delims, backslash separators, and angle-bracketed file URIs', () => {
+  // Finding #1: RFC 3986 empty port (:).
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://fileserver:/share/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://[::1]:/share/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://user:pass@fileserver:/share/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://localhost:/Users/alice/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://user:pass@localhost:/Users/alice/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://user:pass@[::1]:/Users/alice/secret.txt')),
+    'Failed [path]',
+  );
+
+  // Finding #2: RFC 3986 userinfo sub-delimiters (;, ,, ), ').
+  for (const uri of [
+    'file://user;role=admin@fileserver/share/secret.txt',
+    'file://user:p,ass@fileserver/share/secret.txt',
+    'file://user:p)ass@fileserver/share/secret.txt',
+    "file://user:p'ass@fileserver/share/secret.txt",
+    'file://user;role=admin@localhost/Users/alice/secret.txt',
+    'file://user:p,ass@localhost/Users/alice/secret.txt',
+    'file://user:p)ass@localhost/Users/alice/secret.txt',
+    "file://user:p'ass@localhost/Users/alice/secret.txt",
+  ]) {
+    assert.equal(sanitizePublicErrorMessage(new Error('Failed ' + uri)), 'Failed [path]');
+  }
+
+  // Wrapper quotes/parens still prevent swallowing unrelated trailing emails.
+  assert.equal(
+    sanitizePublicErrorMessage(new Error("Failed 'file://localhost',email@example.com/foo")),
+    "Failed 'file://localhost',email@example.com/foo",
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed (file://localhost) email@example.com/foo')),
+    'Failed (file://localhost) email@example.com/foo',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error("Failed 'file://user:pass@fileserver/share/secret.txt'")),
+    "Failed '[path]'",
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed (file://user:pass@fileserver/share/secret.txt)')),
+    'Failed ([path])',
+  );
+
+  // Finding #4: backslash authority-to-path separator.
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://user:pass@fileserver\\share\\secret.txt')),
+    'Failed [path]',
+  );
+
+  // Finding #5: angle-bracketed file:// and POSIX paths, without [path]] artifacts.
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed <file://[::1]/share/secret.txt>')),
+    'Failed <[path]>',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed <file://user:pass@fileserver/share/secret.txt>')),
+    'Failed <[path]>',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed </Users/alice/secret.txt>')),
+    'Failed <[path]>',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://user:pass@fileserver/C:/Users/alice/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(
+      new Error('Failed file://user:pass@fileserver/C:/Users/John Doe/secret.txt because policy'),
+    ),
+    'Failed [path] because policy',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://[::1]/C:/Users/alice/secret.txt')),
+    'Failed [path]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://localhost/C:/Users/alice/secret.txt')),
+    'Failed [path]',
+  );
+
+  // Non-sensitive localhost URI without userinfo remains visible.
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('Failed file://localhost/non-sensitive/path')),
+    'Failed file://localhost/non-sensitive/path',
+  );
+});
+
+test('strips ECMA-48 DCS/SOS/PM/APC control strings and malformed or nested OSC sequences linearly', () => {
+  for (const [label, seq] of [
+    ['C1 DCS', '\u0090junk\u009C'],
+    ['7-bit DCS', '\x1BPjunk\x1B\\'],
+    ['C1 SOS', '\u0098junk\u009C'],
+    ['7-bit SOS', '\x1BXjunk\x1B\\'],
+    ['C1 PM', '\u009Ejunk\u009C'],
+    ['7-bit PM', '\x1B^junk\x1B\\'],
+    ['C1 APC', '\u009Fjunk\u009C'],
+    ['7-bit APC', '\x1B_junk\x1B\\'],
+  ] as const) {
+    assert.equal(
+      redactSensitiveText('tok_ab' + seq + 'cdef', ['tok_abcdef']),
+      '[REDACTED]',
+      label + ' should not split literal secret',
+    );
+    assert.equal(
+      redactSensitiveText('Bearer' + seq + ' secret-token'),
+      'Bearer [REDACTED]',
+      label + ' should not bypass Bearer pattern',
+    );
+  }
+
+  // Malformed OSC containing stray ESC and nested OSC introducer must not fuse onto Bearer.
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('\u009D0;title\x1Babc\u0007Bearer secret')),
+    'Bearer [REDACTED]',
+  );
+  assert.equal(
+    sanitizePublicErrorMessage(new Error('\u009D0;outer\u009D1;inner\u0007Bearer secret')),
+    'Bearer [REDACTED]',
+  );
+  // Unterminated OSC stops at newline so the next line stays visible and redacted.
+  assert.equal(
+    redactSensitiveText('\u009D0;outer\nBearer secret', [], { preserveNewlines: true }),
+    '0;outer\nBearer [REDACTED]',
+  );
+  // DCS/SOS/PM/APC are not terminated by BEL, only by ST.
+  assert.equal(redactSensitiveText('\u0090payload\u0007ok'), 'payloadok');
+
+  const hostile = [
+    '\u0090'.repeat(50_000) + 'end',
+    '\u009D'.repeat(50_000) + 'end',
+    '\x1BP'.repeat(25_000) + 'end',
+    '\u009D' + 'a'.repeat(100_000),
+    '\u009D' + 'a'.repeat(100_000) + '\x1Ba',
+    'file://' + 'a@'.repeat(50_000) + 'localhost/Users/a/b',
+    'file://' + 'a@'.repeat(50_000) + '[::1]/Users/a/b',
+    'file://' + 'a@'.repeat(50_000) + 'x',
+    'file://[' + 'a'.repeat(100_000) + ']/x',
+    'file://[' + ':'.repeat(100_000),
+    'file://host:' + '1'.repeat(100_000) + 'x',
+    'file://' + '@'.repeat(50_000) + 'localhost/Users/a/b',
+    'file:' + '/'.repeat(50_000) + 'user@localhost/Users/a/b',
+    'file://' + 'a:'.repeat(30_000) + '@localhost/Users/a/b',
+    'file://a@b '.repeat(10_000),
+    'file://a@localhost:'.repeat(10_000),
+    'file://'.repeat(20_000) + '[::1]/a',
+    'file://' + 'a@'.repeat(50_000) + 'localhost/non',
+    'file://' + 'a@'.repeat(50_000) + 'localhost:',
+    'file:' + '/'.repeat(50_000) + 'a@localhost/x',
+  ];
+  for (const input of hostile) {
+    const startedAt = performance.now();
+    const result = sanitizePublicErrorMessage(new Error(input));
+    const elapsedMs = performance.now() - startedAt;
+    assert.ok(result.length > 0);
+    assert.ok(elapsedMs < 500, 'Expected linear-time sanitization, took ' + elapsedMs + 'ms');
+  }
+});
